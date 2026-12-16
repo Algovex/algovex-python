@@ -94,6 +94,8 @@ class Client:
             break
         if resp.status_code >= 400:
             self._raise(resp)
+        if resp.status_code == 204:
+            return None
         return resp if raw else resp.json()
 
     def get(self, path, **params):
@@ -191,6 +193,8 @@ class Client:
                       name=indicator, dtype='float64')
         s.index.name = 'period'
         s.attrs['meta'] = body['meta']
+        # A print released on `as_of` itself comes from the release (source 'first_print'), not the vintage store.
+        s.attrs['first_print_periods'] = [p['period'] for p in points if p.get('source') == 'first_print']
         return s
 
     def panel(self, indicators, start=None, end=None, freq='release', prices=None, reactions=False):
@@ -289,3 +293,81 @@ class Client:
                          'max_drawdown_pct': stats.get('max_drawdown_pct'),
                          'total_trades': stats.get('total_trades'), 'created_at': b['created_at']})
         return _frame(rows, ('start', 'end'), ('created_at',))
+
+    # ── live signals at release time ──────────────────────────────────────
+
+    def subscribe_signals(self, strategy, symbol, interval='5m', asset_type='fx', email=True, webhook_url=None):
+        """Get a strategy's trades live: when a release its macro nodes watch comes out, we run it on live bars
+        (interval 1m to 1h) and send each trade it makes (in-app, email, and a signed POST to webhook_url).
+        Returns the subscription, including the webhook signing `secret`."""
+        if isinstance(strategy, (dict, pd.Series)):
+            strategy = strategy['id']
+        payload = {'strategy': str(strategy), 'symbol': symbol, 'interval': interval, 'asset_type': asset_type,
+                   'email': email, 'webhook_url': webhook_url}
+        return self.request('POST', '/v1/signals/subscriptions/',
+                            json={k: v for k, v in payload.items() if v is not None})['data']
+
+    def signal_subscriptions(self):
+        """Your signal subscriptions (strategy, symbol, interval, indicators watched, delivery, active)."""
+        rows = self.get('/v1/signals/subscriptions/')['data']
+        for r in rows:
+            r['strategy_name'] = r['strategy']['name']
+            r['strategy'] = r['strategy']['id']
+        return _frame(rows, datetimes=('created_at', 'last_evaluated_at'))
+
+    def update_signal_subscription(self, subscription_id, is_active=None, email=None, webhook_url=None):
+        """Pause/resume (is_active), switch email, or change the webhook URL ('' removes it)."""
+        payload = {'is_active': is_active, 'email': email, 'webhook_url': webhook_url}
+        return self.request('PATCH', f'/v1/signals/subscriptions/{int(subscription_id)}/',
+                            json={k: v for k, v in payload.items() if v is not None})['data']
+
+    def unsubscribe_signals(self, subscription_id):
+        """Delete a signal subscription."""
+        self.request('DELETE', f'/v1/signals/subscriptions/{int(subscription_id)}/')
+
+    def signals(self):
+        """Your 50 latest signals: action, symbol, price, bar close, strategy, the release that triggered it."""
+        rows = []
+        for x in self.get('/v1/signals/')['data']:
+            r = x.get('release') or {}
+            rows.append({'id': x['id'], 'bar_close': x['bar_close'], 'action': x['action'], 'symbol': x['symbol'],
+                         'price': x['price'], 'interval': x['interval'], 'strategy': x['strategy']['name'],
+                         'strategy_id': x['strategy']['id'], 'indicator': r.get('indicator'),
+                         'actual': r.get('actual'), 'consensus': r.get('consensus'), 'surprise': r.get('surprise'),
+                         'webhook_status': (x.get('webhook') or {}).get('status')})
+        return _frame(rows, datetimes=('bar_close',))
+
+    # ── before the release: markets vs consensus ──────────────────────────
+
+    def scanner(self, days=14):
+        """Upcoming releases with prediction-market odds: consensus, market-implied, our forecast, the gap (also as
+        a multiple of the consensus's usual miss), P(print above / below consensus), and how often the market's side
+        was right the last times it disagreed with the consensus (hits, misses, hit_rate)."""
+        body = self.get('/macro/v1/scanner/', days=days)
+        rows = []
+        for r in body['rows']:
+            rec = r.get('record') or {}
+            side, h2h = rec.get('market_side') or {}, rec.get('market_vs_consensus') or {}
+            rows.append({k: v for k, v in r.items() if k != 'record'} | {
+                'past_disagreements': side.get('n'), 'past_hits': side.get('hits'), 'past_misses': side.get('misses'),
+                'past_hit_rate': side.get('hit_rate'), 'market_closer': h2h.get('market_closer'),
+                'compared': h2h.get('n')})
+        return _frame(rows, datetimes=('scheduled_at',))
+
+    def create_study(self, indicators, name=None, since=None, notify=True):
+        """Save a study (markets vs consensus vs our forecast, odds calibration, next release) for up to 10
+        indicators; it updates after every release and, with notify, emails you the new record."""
+        payload = {'indicators': [indicators] if isinstance(indicators, str) else list(indicators), 'name': name,
+                   'since': _date(since), 'notify': notify}
+        return self.request('POST', '/macro/v1/studies/', json={k: v for k, v in payload.items() if v is not None})['data']
+
+    def studies(self):
+        """Your saved studies (id, name, indicators, since, notify)."""
+        return pd.DataFrame(self.get('/macro/v1/studies/')['data'])
+
+    def study(self, study_id):
+        """A saved study's current results, one entry per indicator (dict)."""
+        return self.get(f'/macro/v1/studies/{int(study_id)}/')['data']
+
+    def delete_study(self, study_id):
+        self.request('DELETE', f'/macro/v1/studies/{int(study_id)}/')

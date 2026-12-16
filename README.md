@@ -42,7 +42,7 @@ bt.stats["sharpe_ratio"], bt.equity().tail(), bt.trades().head()
 | `releases(indicator, start=, end=, kind=)` | release history (pages followed for you) |
 | `release(id)`, `releases_by_id(ids)` | full detail: consensus sources, odds by outcome |
 | `updates(since=)` | releases captured since a time; poll with `df.attrs["server_time"]` |
-| `series(code, as_of=)` | values by period as they stood on `as_of` (a `pd.Series`) |
+| `series(code, as_of=)` | values by period as they stood on `as_of` (a `pd.Series`; `attrs['first_print_periods']` marks a print released that day) |
 | `panel(indicators, start=, end=, freq=, prices=, reactions=)` | point-in-time panel (Pro + Data) |
 | `odds_history(code, start=, end=, venue=)` | Kalshi/Polymarket snapshots before each release |
 | `surprise_index(country=, kind=, basis=)` | daily surprise index |
@@ -60,6 +60,39 @@ bt.stats["sharpe_ratio"], bt.equity().tail(), bt.trades().head()
 | `get_backtest(id)`, `backtests()` | one run, or your recent runs |
 
 Pro: 10 API backtests a day, one at a time. Pro + Data: 100 a day, two at a time.
+
+## Before the release: markets vs consensus
+
+```python
+av.scanner(days=14)       # upcoming releases where Kalshi/Polymarket and the consensus disagree, with the market's record
+s = av.create_study(["us-cpi-mom", "us-initial-claims"], name="Inflation & claims")
+av.study(s["id"])         # market vs consensus vs our forecast, calibration, next release; updates after every print
+```
+
+| Method | Returns |
+|---|---|
+| `scanner(days=14)` | upcoming priced releases: consensus, market-implied, forecast, gap, P(above/below consensus), past hit rate |
+| `create_study(indicators, name=, since=, notify=)`, `studies()`, `study(id)`, `delete_study(id)` | saved studies |
+
+## Live signals at release time
+
+When an economic release a strategy trades on comes out, we run the strategy on live bars and send each trade it
+makes about two minutes after the bar closes: in-app, by email, and as a signed POST to your webhook.
+
+```python
+sub = av.subscribe_signals(strategy, "XAUUSD", interval="5m", webhook_url="https://you.example.com/hook")
+sub["secret"]            # verify X-Algovex-Signature with it
+av.signals()             # the latest signals: action, price, bar_close, the release that triggered it
+```
+
+| Method | Returns |
+|---|---|
+| `subscribe_signals(strategy, symbol, interval=, asset_type=, email=, webhook_url=)` | the subscription (with its signing secret) |
+| `signal_subscriptions()`, `update_signal_subscription(id, ...)`, `unsubscribe_signals(id)` | manage them |
+| `signals()` | your 50 latest signals |
+
+Pro: 3 strategies on signals, Pro + Data: 20. The strategy needs a Macro block (e.g. the "Trade the CPI surprise"
+library strategies).
 
 ## Errors and limits
 

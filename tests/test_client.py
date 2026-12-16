@@ -127,5 +127,24 @@ class ClientTests(unittest.TestCase):
         self.assertIn('No data', str(ctx.exception))
 
 
+    def test_signals(self):
+        sub = {'id': 7, 'strategy': {'id': 's1', 'name': 'NFP gold'}, 'symbol': 'XAUUSD', 'interval': '5m',
+               'indicators': ['us-nonfarm-payrolls'], 'email': True, 'webhook_url': None, 'is_active': True,
+               'created_at': '2026-12-16T05:00:00Z', 'last_evaluated_at': None, 'secret': 'whsec_x'}
+        sig = {'id': 'sig_1', 'bar_close': '2026-12-04T13:40:00Z', 'action': 'BUY', 'symbol': 'XAUUSD', 'price': 3705.19,
+               'interval': '5m', 'strategy': {'id': 's1', 'name': 'NFP gold'}, 'webhook': None,
+               'release': {'indicator': 'us-nonfarm-payrolls', 'actual': -6, 'consensus': 90, 'surprise': -96}}
+        av = client(FakeResponse(201, {'data': sub}), FakeResponse(200, {'data': [sub]}),
+                    FakeResponse(200, {'data': [sig]}), FakeResponse(204, text=''))
+        self.assertEqual(av.subscribe_signals({'id': 's1'}, 'XAUUSD', webhook_url='https://x.io/h')['secret'], 'whsec_x')
+        self.assertEqual(av.session.calls[0][3], {'strategy': 's1', 'symbol': 'XAUUSD', 'interval': '5m',
+                                                  'asset_type': 'fx', 'email': True, 'webhook_url': 'https://x.io/h'})
+        self.assertEqual(av.signal_subscriptions()['strategy_name'].iloc[0], 'NFP gold')
+        df = av.signals()
+        self.assertEqual((df['action'].iloc[0], df['surprise'].iloc[0]), ('BUY', -96))
+        self.assertIsNone(av.unsubscribe_signals(7))
+        self.assertEqual(av.session.calls[-1][:2], ('DELETE', 'https://x/api/v1/signals/subscriptions/7/'))
+
+
 if __name__ == '__main__':
     unittest.main()
