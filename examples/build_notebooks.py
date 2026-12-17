@@ -138,45 +138,141 @@ plt.tight_layout()
 table.round(3)'''),
     ],
     '04_backtest_by_api.ipynb': [
-        ('md', '''# Backtest a payrolls strategy by API
+        ('md', '''# From event study to backtest: UK CPI and GBP/USD
 
-Run backtests from your own code: pick a strategy (yours or the public library), run it, and get the stats,
-equity curve and trades as DataFrames. Then check that the result survives higher costs and another market.
-Pro: 10 API backtests a day, one at a time. Pro + Data: 100 a day, two at a time.'''),
+A research loop you can run from your own code:
+
+1. **Look at the event study first**: when UK CPI surprises, where does GBP/USD move, and when?
+2. **Turn it into a strategy** (and its opposite) with `create_strategy`, and **backtest both** by API.
+3. **Split the history**: does it work in 2019–2022 *and* 2023–2026, or only in one?
+4. **Stress it**: wider spreads, another market.
+
+Needs Pro + Data for the panel; the backtests run on Pro too (10 a day, one at a time; Pro + Data: 100, two at a time).'''),
         ('code', SETUP),
-        ('code', '''library = av.strategies(defaults=True)
-payrolls = library[library["name"].str.contains("payrolls", case=False)]
-payrolls[["id", "name"]]'''),
-        ('md', '''Each run of 5-minute bars since 2019 (~560k bars) takes about 5 minutes; `wait=False` returns at once and `bt.wait()` picks it up later.'''),
-        ('code', '''strategy = payrolls.iloc[0]
-print(strategy["name"])
-base = av.backtest(strategy, "XAUUSD", asset_type="fx", interval="5m", start="2019-01-01")
-base'''),
-        ('code', '''pd.Series(base.stats)[["return_pct", "annual_return", "sharpe_ratio", "max_drawdown_pct",
-                        "total_trades", "won_trades", "lost_trades", "benchmark_return_pct"]]'''),
-        ('code', '''eq = base.equity()
-ax = eq.plot(figsize=(10, 4), title=f"{strategy['name']}: equity vs buy and hold")
-ax.set_ylabel("Account value")
-plt.tight_layout()'''),
-        ('code', '''base.trades().tail(10)'''),
-        ('md', '''## Robustness: higher costs, another market
+        ('md', '''## 1. The event study
 
-A result that disappears when costs double, or only works on one market, is probably noise.'''),
-        ('code', '''runs = {
-    "gold, base costs": base,
-    "gold, 3x slippage": av.backtest(strategy, "XAUUSD", asset_type="fx", interval="5m", start="2019-01-01",
-                                     slippage_perc=0.3),
-    "EUR/USD": av.backtest(strategy, "EURUSD", asset_type="fx", interval="5m", start="2019-01-01"),
+`reactions=True` adds our measured GBP/USD moves (from the minute before 07:00 UK time) to every CPI release.
+We flip the sign when CPI came in below consensus, so a positive number means "moved the way the surprise
+points" (hotter CPI, stronger pound). In-line prints are left out.'''),
+        ('code', '''cpi = av.panel(["gb-cpi-yoy"], start="2019-01-01", reactions=True)
+cpi = cpi.dropna(subset=["surprise", "rx_gbpusd_5m", "rx_gbpusd_60m"])
+cpi = cpi[cpi["surprise"].abs() >= 0.05]  # reported to 0.1pp: skip in-line prints
+side = cpi["surprise"].apply(lambda s: 1 if s > 0 else -1)
+cpi = cpi.assign(
+    first_5m=side * cpi["rx_gbpusd_5m"],                          # before a 5-minute-bar strategy can act
+    next_55m=side * (cpi["rx_gbpusd_60m"] - cpi["rx_gbpusd_5m"]),  # what it can still catch
+    period=cpi["date"].dt.year.map(lambda y: "2019-2022" if y <= 2022 else "2023-2026"),
+)
+study = cpi.groupby("period").agg(releases=("date", "size"), first_5m=("first_5m", "mean"),
+                                  next_55m=("next_55m", "mean"),
+                                  next_55m_same_way=("next_55m", lambda x: (x > 0).mean()))
+study.round(3)'''),
+        ('code', '''ax = study[["first_5m", "next_55m"]].plot.bar(figsize=(7, 4), rot=0, width=0.7)
+ax.set_ylabel("Avg GBP/USD move in the surprise direction (%)")
+ax.set_xlabel("")
+ax.set_title("UK CPI surprises: GBP/USD in the first 5 minutes and the 55 after")
+ax.legend(["first 5 minutes", "next 55 minutes"])
+plt.tight_layout()'''),
+        ('md', '''Most of the move is in the first 5 minutes, which a strategy on 5-minute bars can't catch: it enters on the
+next bar's open. But the pound kept drifting the same way over the following 55 minutes, weakly in 2019–2022
+and more clearly since 2023. That is the idea to test: **follow the surprise for an hour**, against its mirror
+image, **fade it**.
+
+## 2. Two strategies, built in code
+
+A strategy is a graph of blocks, the same as in the builder. This one: on the first bar after a UK CPI release,
+buy GBP/USD if CPI beat the consensus, short it if it missed; close after 12 bars (an hour). The fade version swaps
+buy and short.'''),
+        ('code', '''def release_strategy(indicator, on_beat, on_miss, hold_bars=12, threshold=0.05):
+    # On the first bar after `indicator` is released: `on_beat` ("buy"/"short") when actual - consensus >
+    # threshold, `on_miss` when below -threshold; close after `hold_bars` bars.
+    n = lambda i, t, d: {"id": i, "type": t, "position": {"x": 0, "y": 0}, "data": d}
+    e = lambda a, b, h: {"id": f"{a}-{b}-{h}", "source": a, "target": b, "sourceHandle": "output", "targetHandle": h}
+    nodes = [n("released", "macro", {"mode": "just_released", "indicator": indicator}),
+             n("one", "value", {"value": 1}), n("is_release", "condition", {"operator": "equals"}),
+             n("surprise", "macro", {"mode": "surprise_market", "indicator": indicator}),
+             n("age", "position_age", {"unit": "bars"}), n("hold", "value", {"value": hold_bars - 1}),
+             n("time_up", "condition", {"operator": "greater_than"}),
+             n("exit", "action", {"action": "close", "size_pct": 100})]
+    edges = [e("released", "is_release", "left"), e("one", "is_release", "right"),
+             e("age", "time_up", "left"), e("hold", "time_up", "right"), e("time_up", "exit", "input")]
+    for side, action, level, op in (("beat", on_beat, threshold, "greater_than"),
+                                    ("miss", on_miss, -threshold, "less_than")):
+        nodes += [n(f"{side}_level", "value", {"value": level}), n(side, "condition", {"operator": op}),
+                  n(f"{side}_and", "logic", {"operator": "and"}),
+                  n(f"{side}_act", "action", {"action": action, "size_pct": 100})]
+        edges += [e("surprise", side, "left"), e(f"{side}_level", side, "right"),
+                  e("is_release", f"{side}_and", "input"), e(side, f"{side}_and", "input"),
+                  e(f"{side}_and", f"{side}_act", "input")]
+    return {"nodes": nodes, "edges": edges}
+
+
+def get_or_create(name, graph):
+    mine = av.strategies()
+    found = mine[mine["name"] == name] if len(mine) else mine
+    return found.iloc[0]["id"] if len(found) else av.create_strategy(name, graph)["id"]
+
+
+follow = get_or_create("UK CPI: follow the surprise on GBP/USD for 1 hour", release_strategy("gb-cpi-yoy", "buy", "short"))
+fade = get_or_create("UK CPI: fade the surprise on GBP/USD for 1 hour", release_strategy("gb-cpi-yoy", "short", "buy"))'''),
+        ('md', '''## 3. Backtest both, in two periods
+
+FX runs are commission-free by default; the cost is the spread. Two pips is a conservative GBP/USD spread for the
+minutes after a release (it's under one pip most of the day). Each run of 5-minute bars takes a few minutes.'''),
+        ('code', '''def run(strategy, start, end=None, symbol="GBPUSD", spread_pips=2):
+    return av.backtest(strategy, symbol, asset_type="fx", interval="5m", start=start, end=end,
+                       options={"spread_pips": spread_pips})
+
+
+def summary(bt):
+    s, trades = bt.stats, pd.DataFrame(bt.stats["closed_trades"])
+    return {"trades": s["total_trades"], "won": s["won_trades"],
+            "win_rate": round(s["won_trades"] / s["total_trades"], 2),
+            "avg_trade_pct": round(trades["pnl_pct"].mean(), 3), "return_pct": s["return_pct"],
+            "max_drawdown_pct": round(s["max_drawdown_pct"], 2)}
+
+
+PERIODS = {"2019-2022": ("2019-01-01", "2022-12-31"), "2023-2026": ("2023-01-01", None)}
+runs = {(name, period): run(sid, *dates)
+        for name, sid in (("follow", follow), ("fade", fade)) for period, dates in PERIODS.items()}
+pd.DataFrame({k: summary(bt) for k, bt in runs.items()}).T'''),
+        ('code', '''# Every trade after the spread, added up: follow vs fade across both periods
+fig, ax = plt.subplots(figsize=(10, 4))
+for name, color in (("follow", "tab:blue"), ("fade", "tab:orange")):
+    trades = pd.concat([pd.DataFrame(runs[(name, p)].stats["closed_trades"]) for p in PERIODS])
+    trades["exit_date"] = pd.to_datetime(trades["exit_date"])
+    ax.step(trades["exit_date"], trades["pnl_pct"].cumsum(), where="post", color=color, label=name)
+ax.axhline(0, color="grey", lw=0.8)
+ax.axvline(pd.Timestamp("2023-01-01"), color="grey", ls="--", lw=0.8)
+ax.set_ylabel("Sum of trade returns (%)")
+ax.set_title("UK CPI on GBP/USD, 1-hour hold, 2-pip spread: follow vs fade")
+ax.legend()
+plt.tight_layout()'''),
+        ('md', '''## 4. Stress the better one
+
+A result that disappears when costs triple, or only works on one market, is probably noise. Three times the
+spread (6 pips), and GBP/JPY: a pound move after UK CPI should show up there too.'''),
+        ('code', '''checks = {
+    "GBP/USD, 2 pips": runs[("follow", "2023-2026")],
+    "GBP/USD, 6 pips": run(follow, "2023-01-01", spread_pips=6),
+    "GBP/JPY, 2 pips": run(follow, "2023-01-01", symbol="GBPJPY"),
 }
-pd.DataFrame({name: {k: bt.stats.get(k) for k in ("return_pct", "sharpe_ratio", "max_drawdown_pct", "total_trades")}
-              for name, bt in runs.items()}).T'''),
-        ('code', '''for name, bt in runs.items():
-    print(f"{name:20s} {bt.url}")'''),
+pd.DataFrame({k: summary(bt) for k, bt in checks.items()}).T'''),
+        ('code', '''for (name, period), bt in runs.items():
+    print(f"{name:7s} {period}  {bt.url}")
+for name, bt in list(checks.items())[1:]:
+    print(f"{name:16s} {bt.url}")'''),
         ('md', '''## Reading the result
 
-This library strategy loses money since 2019, loses more with higher costs, and doesn't work on EUR/USD either:
-a clear "don't trade it". That is what this check is for. Change the rules in the strategy builder (or post your own
-graph with `av.create_strategy`), rerun these three cells, and keep only what survives all three.'''),
+- **Fading** loses in both periods: the pound doesn't snap back within the hour.
+- **Following** is about flat in 2019–2022 and positive since 2023, in line with the event study. It still makes
+  a little at three times the spread, and works on GBP/JPY too.
+- But the edge per trade is small (a few hundredths of a percent), there are only ~40 trades per period, and it
+  only showed up in the second half. That is "worth watching", not "trade it with size".
+
+Next: get it as a live signal (`av.subscribe_signals(follow, "GBPUSD")`) and see whether it keeps working on new
+releases, or try other holds and thresholds (`hold_bars`, `threshold`) on 2019–2022 first and check them on
+2023–2026, never the other way round.'''),
     ],
 }
 

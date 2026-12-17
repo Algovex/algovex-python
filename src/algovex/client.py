@@ -266,7 +266,9 @@ class Client:
                  commission_perc=None, slippage_perc=None, fill_on_close=None, options=None, param_overrides=None,
                  wait=True, timeout=900):
         """Run a backtest. `strategy` is an id (or a dict/row with 'id'). asset_type: 'stock', 'fx' or
-        'crypto'. With wait=True (default) blocks until it finishes and raises BacktestFailed if it fails;
+        'crypto'. Costs default to 0.1% commission + 0.1% slippage per fill for stock/crypto and 0 for fx: pass
+        options={'spread_pips': 2} for a realistic FX spread. With wait=True (default) blocks until it finishes
+        and raises BacktestFailed if it fails;
         wait=False returns the queued Backtest at once (call .wait() later)."""
         if isinstance(strategy, (dict, pd.Series)):
             strategy = strategy['id']
