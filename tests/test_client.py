@@ -148,3 +148,212 @@ class ClientTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class RegimeTests(unittest.TestCase):
+    RESULT = {
+        'start': '2010-01-31', 'end': '2010-03-31', 'periods': 3, 'frequency': 'monthly', 'regimes': ['Low', 'High'],
+        'dimensions': [{'name': 'Inflation', 'method': 'threshold', 'labels': ['Low', 'High']}],
+        'current': {'date': '2010-03-31', 'regime': 'High'}, 'dates': ['2010-01-31', '2010-02-28', '2010-03-31'],
+        'timeline': [{'date': '2010-01-31', 'regime': 'Low', 'states': ['Low']},
+                     {'date': '2010-02-28', 'regime': 'High', 'states': ['High']},
+                     {'date': '2010-03-31', 'regime': 'High', 'states': ['High']}],
+        'transitions': {'Low': {'Low': 0.0, 'High': 1.0}, 'High': {'Low': 0.0, 'High': 1.0}},
+        'share': {'Low': 33.3, 'High': 66.7},
+        'assets': [{'asset': 'SPY', 'rows': [{'regime': 'Low', 'annual_return': -5.0}, {'regime': 'High', 'annual_return': 9.0}]}],
+        'curves': {'SPY': {'Buy and hold': [100, 101, 103], 'Low': [100, 99, 99], 'High': [100, 100, 102]}},
+        'variables': [{'dimension': 'Inflation', 'variable': 'US CPI YoY', 'values': [1.0, 3.0, 3.1]}],
+    }
+
+    def test_build_apply_and_save(self):
+        av = client(FakeResponse(body={'spec': {'x': 1}, 'result': self.RESULT}),
+                    FakeResponse(201, {'data': {'id': 5, 'spec': {'normalized': True}}}))
+        r = (av.new_regime(start='2010-01-01')
+             .threshold('Inflation', algovex.indicator('us-cpi-yoy'), cuts=[2.5], labels=['Low', 'High'])
+             .hmm('Macro', [algovex.indicator('us-cpi-yoy'), algovex.market('SPY', 'pct_change', 12)], states=3))
+        res = r.apply(['SPY'])
+        method, url, _, body = av.session.calls[0]
+        self.assertEqual((method, url), ('POST', 'https://x/api/macro/v1/regimes/run/'))
+        dims = body['spec']['dimensions']
+        self.assertEqual(dims[0], {'name': 'Inflation', 'method': 'threshold', 'params': {'cuts': [2.5]},
+                                   'labels': ['Low', 'High'],
+                                   'variables': [{'source': 'indicator', 'code': 'us-cpi-yoy', 'transform': 'level'}]})
+        self.assertEqual(dims[1]['variables'][1], {'source': 'market', 'symbol': 'SPY', 'transform': 'pct_change',
+                                                   'window': 12})
+        self.assertEqual(body['spec']['assets'], ['SPY'])
+        self.assertEqual(res.stats.loc[('SPY', 'High'), 'annual_return'], 9.0)
+        self.assertEqual(list(res.timeline['Inflation']), ['Low', 'High', 'High'])
+        self.assertEqual(res.transitions.loc['Low', 'High'], 1.0)
+        self.assertEqual(res.curves('SPY')['High'].iloc[-1], 102)
+        self.assertEqual(res.current['regime'], 'High')
+        r.save('Mine')
+        self.assertEqual(av.session.calls[1][3]['spec']['assets'], ['SPY'])   # the tested assets are saved
+        self.assertEqual((r.id, r.spec), (5, {'normalized': True}))
+        self.assertEqual(av.session.calls[1][3]['run'], False)
+
+    def test_saved_regimes_shared_with_the_web(self):
+        spec = {'frequency': 'monthly', 'dimensions': [], 'assets': ['SPY']}
+        av = client(FakeResponse(body={'data': [{'id': 7, 'name': 'Web one', 'created_via': 'web', 'spec': spec}]}),
+                    FakeResponse(body={'data': {'id': 7, 'name': 'Web one', 'spec': spec}}),
+                    FakeResponse(body={'spec': spec, 'result': self.RESULT}),
+                    FakeResponse(body={'data': {'id': 7, 'spec': spec}}))
+        self.assertEqual(list(av.regimes()['created_via']), ['web'])
+        r = av.regime(7)
+        self.assertEqual(r.apply().raw['periods'], 3)
+        self.assertEqual(av.session.calls[2][3]['spec']['assets'], ['SPY'])
+        r.save()
+        self.assertEqual(av.session.calls[3][:2], ('PATCH', 'https://x/api/macro/v1/regimes/7/'))
+
+    def test_upload_series_from_pandas(self):
+        av = client(FakeResponse(201, {'data': {'id': 3}}))
+        s = pd.Series([1.0, None, 2.0], index=pd.to_datetime(['2020-01-31', '2020-02-29', '2020-03-31']))
+        self.assertEqual(av.upload_series('Fund', s, kind='returns'), 3)
+        body = av.session.calls[0][3]
+        self.assertEqual(body['points'], [['2020-01-31', 1.0], ['2020-03-31', 2.0]])
+        self.assertEqual(body['kind'], 'returns')
+
+    def test_allocation_alerts_and_changes(self):
+        av = client(FakeResponse(201, {'data': {'id': 9, 'spec': {}}}),
+                    FakeResponse(body={'data': {'id': 9, 'changes': [{'from': 'Low', 'to': 'High', 'as_of': '2026-12-01',
+                                                                    'detected_at': '2026-12-02T21:45:00Z'}]}}),
+                    FakeResponse(body={'data': {'alerts': {'email': False, 'webhook': False}}}))
+        r = (av.new_regime().threshold('Inflation', algovex.indicator('us-cpi-yoy'), cuts=[3], labels=['Low', 'High'])
+             .allocate({'High': 'GLD', 'Low': {'SPY': 0.6, 'TLT': 0.4}}, cost_bps=10))
+        self.assertEqual(r.spec['allocation'], {'High': {'GLD': 1}, 'Low': {'SPY': 0.6, 'TLT': 0.4}})
+        r.save('Mine', alerts=True)
+        body = av.session.calls[0][3]
+        self.assertEqual((body['alerts'], body['spec']['cost_bps']), ({'email': True}, 10))
+        self.assertEqual(r.changes()['to'].tolist(), ['High'])
+        self.assertEqual(av.regime_alerts(9, email=False), {'email': False, 'webhook': False})
+        self.assertEqual(av.session.calls[2][3], {'alerts': {'email': False}})
+
+
+class ToolsTests(unittest.TestCase):
+    def test_check_lookahead_and_features(self):
+        result = {'cpi': {'indicator': 'us-cpi-yoy', 'verdict': 'lookahead', 'summary': 's', 'checked': 2,
+                          'counts': {'ok': 0, 'stale': 0, 'revised': 0, 'future': 2, 'unmatched': 0, 'no_data': 0},
+                          'median_days_early': 14, 'matched_as': 'headline',
+                          'examples': [{'date': '2020-01-31', 'status': 'future'}]},
+                  'x': {'error': 'Unknown indicator'}}
+        feats = {'columns': ['date', 'us-cpi-yoy', 'regime_7'], 'data': [['2020-01-31', 2.3, 'High']],
+                 'meta': {'rows': 1}}
+        av = client(FakeResponse(body={'data': result}), FakeResponse(body=feats))
+        df = pd.DataFrame({'cpi': [2.5, None, 2.3], 'x': [1, 2, 3]},
+                          index=pd.to_datetime(['2020-01-31', '2020-02-29', '2020-03-31']))
+        out = av.check_lookahead(df, {'cpi': 'us-cpi-yoy', 'x': 'nope'})
+        sent = av.session.calls[0][3]
+        self.assertEqual(sent['columns']['cpi'], [['2020-01-31', 2.5], ['2020-03-31', 2.3]])
+        self.assertEqual(out.loc['cpi', 'verdict'], 'lookahead')
+        self.assertEqual(out.loc['x', 'verdict'], 'error')
+        self.assertEqual(len(out.attrs['examples']['cpi']), 1)
+        f = av.features(set='us_core', start='2020-01-01', regimes=[7])
+        self.assertEqual(av.session.calls[1][2]['regimes'], '7')
+        self.assertEqual(f.loc['2020-01-31', 'regime_7'], 'High')
+
+
+class RegimeExtrasTests(unittest.TestCase):
+    def test_around_switches_variants_and_series_as_of(self):
+        raw = dict(RegimeTests.RESULT, variants=3)
+        raw['assets'] = [dict(raw['assets'][0], switches={'offsets': [-1, 0, 1], 'regimes': {
+            'Low': {'n': 2, 'entries': 2, 'path': [-0.5, 0.0, 1.5]}, 'High': {'n': 0, 'entries': 1, 'path': None}}})]
+        res = algovex.RegimeResult(raw)
+        sw = res.around_switches('SPY')
+        self.assertEqual(sw.loc['Low', 1], 1.5)
+        self.assertEqual(sw.loc['High', 'n'], 0)
+        self.assertEqual(res.variants, 3)
+        av = client(FakeResponse(body={'spec': {}, 'result': RegimeTests.RESULT}))
+        r = av.new_regime().trend('Growth', algovex.indicator('us-industrial-production-yoy')).allocate({'Above trend': 'SPY'})
+        r.series(as_of='2020-03-31')
+        sent = av.session.calls[0][3]['spec']
+        self.assertEqual((sent['end'], sent['assets']), ('2020-03-31', []))
+        self.assertNotIn('allocation', sent)
+
+
+class RevisionsTests(unittest.TestCase):
+    def test_revisions_frame_and_summary(self):
+        body = {'indicator': 'us-nonfarm-payrolls', 'summary': {'overall': {'mean': -3.4}}, 'meta': {},
+                'data': [{'period': '2024-06-01', 'published': '2024-07-05', 'first': 206.0, 'latest': 87.0,
+                          'revision': -119.0}]}
+        av = client(FakeResponse(body=body))
+        df = av.revisions('us-nonfarm-payrolls', start='2000-01-01')
+        self.assertEqual(av.session.calls[0][2], {'indicator': 'us-nonfarm-payrolls', 'start': '2000-01-01'})
+        self.assertEqual(df.loc['2024-06-01', 'revision'], -119.0)
+        self.assertEqual(df.attrs['summary']['overall']['mean'], -3.4)
+
+    def test_surprises_frame(self):
+        body = {'summary': {'by_benchmark': {'consensus': {'mean': -3.5}}}, 'meta': {}, 'benchmarks': ['consensus'],
+                'data': [{'release_date': '2026-12-11', 'period': '2026-12-06', 'actual': 189.0, 'consensus': 195.0,
+                          'surprise_consensus': -6.0, 'z_consensus': -0.8}]}
+        av = client(FakeResponse(body=body))
+        df = av.surprises('us-initial-claims')
+        self.assertEqual(df.loc['2026-12-11', 'z_consensus'], -0.8)
+        self.assertEqual(df.attrs['summary']['by_benchmark']['consensus']['mean'], -3.5)
+
+    def test_expectations_with_path(self):
+        body = {'summary': {'drift_24h': {'toward_actual_pct': 62.5}}, 'meta': {},
+                'data': [{'release_id': 5, 'release_date': '2026-12-11', 't24h': 196.0, 'close': 192.0, 'actual': 189.0}],
+                'path': {'points': [['2026-12-10T13:30:00+00:00', 196.0], ['2026-12-11T13:25:00+00:00', 192.0]]}}
+        av = client(FakeResponse(body=body))
+        df = av.expectations('us-initial-claims', release=5)
+        self.assertEqual(df.loc['2026-12-11', 'close'], 192.0)
+        self.assertEqual(df.attrs['path'].iloc[-1], 192.0)
+        self.assertEqual(df.attrs['summary']['drift_24h']['toward_actual_pct'], 62.5)
+
+
+class BriefTests(unittest.TestCase):
+    def test_brief_frame_and_markdown(self):
+        body = {'date': '2026-12-24', 'tz': 'America/New_York', 'markdown': '# Release brief',
+                'releases': [{'scheduled_at': '2026-12-24T13:30:00+00:00', 'country': 'US', 'indicator': 'us-initial-claims',
+                              'name': 'Initial Jobless Claims', 'importance': 'medium', 'consensus': None,
+                              'market_implied': 183.4, 'notes': ['x'], 'history': {}}]}
+        av = client(FakeResponse(body=body))
+        df = av.brief('2026-12-24', country=['US'])
+        self.assertEqual(av.session.calls[0][2]['country'], 'US')
+        self.assertEqual(df.loc[0, 'market_implied'], 183.4)
+        self.assertTrue(df.attrs['markdown'].startswith('# Release brief'))
+
+
+class TemplateTests(unittest.TestCase):
+    def test_template_writes_notebook(self):
+        import os
+        import tempfile
+        nb = {'cells': [], 'nbformat': 4}
+        av = client(FakeResponse(body=nb, headers={'Content-Disposition': 'attachment; filename="algovex-revisions-x.ipynb"'}),
+                    FakeResponse(body=nb, headers={}))
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        with tempfile.TemporaryDirectory() as d:
+            os.chdir(d)
+            path = av.template('revisions', indicator='us-cpi-mom')
+            self.assertEqual(path, 'algovex-revisions-x.ipynb')
+            self.assertEqual(json.load(open(path))['nbformat'], 4)
+            r = av.new_regime().trend('Growth', algovex.indicator('us-industrial-production-yoy'))
+            av.template('regime', path='mine.ipynb', regime=r)
+            self.assertEqual(av.session.calls[1][0], 'POST')
+            self.assertIn('dimensions', av.session.calls[1][3]['params']['spec'])
+
+
+class BrowserLabTests(unittest.TestCase):
+    """Algovex Lab (Pyodide): the key comes from the lab's hidden config file, never from the notebook."""
+
+    def test_reads_the_lab_config_in_pyodide_only(self):
+        import tempfile
+        from algovex import client as client_module
+        with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as f:
+            json.dump({'api_key': 'avx_lab', 'base_url': 'https://algovex.ai/api'}, f)
+        with mock.patch.dict('os.environ', {}, clear=True), mock.patch.object(client_module, 'BROWSER_CONFIG', f.name):
+            with mock.patch.object(client_module.sys, 'platform', 'emscripten'):
+                av = algovex.Client(session=FakeSession([]))
+                self.assertEqual((av.api_key, av.base_url), ('avx_lab', 'https://algovex.ai/api'))
+                self.assertNotIn('User-Agent', av.session.headers)  # browsers refuse it
+                self.assertEqual(algovex.Client(api_key='avx_mine', session=FakeSession([])).api_key, 'avx_mine')
+            with self.assertRaises(algovex.AuthenticationError):  # not in a browser: the file is ignored
+                algovex.Client()
+
+    def test_mixed_iso_timestamps_and_a_quiet_brief(self):
+        from algovex.client import _utc
+        idx = _utc(['2026-11-24T17:45:00.117963+00:00', '2026-11-24T18:00:00+00:00'])
+        self.assertEqual(str(idx[1]), '2026-11-24 18:00:00+00:00')
+        b = client(FakeResponse(body={'date': '2026-12-20', 'releases': [], 'markdown': '# Release brief'})).brief('2026-12-20')
+        self.assertEqual(len(b), 0)
+        self.assertIn('consensus', b.columns)

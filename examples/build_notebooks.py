@@ -1,6 +1,6 @@
 """
 Writes the example notebooks (PLT-11) from the cells below, so they stay reviewable as plain Python.
-Run: python sdk/python/examples/build_notebooks.py   (then execute them with a key to fill in the outputs:
+Run: python sdk/python/examples/build_notebooks.py [names...]   (all by default; then execute them with a key to fill in the outputs:
 ALGOVEX_API_KEY=avx_... jupyter nbconvert --to notebook --execute --inplace sdk/python/examples/*.ipynb)
 """
 import json
@@ -274,6 +274,51 @@ Next: get it as a live signal (`av.subscribe_signals(follow, "GBPUSD")`) and see
 releases, or try other holds and thresholds (`hold_bars`, `threshold`) on 2019–2022 first and check them on
 2023–2026, never the other way round.'''),
     ],
+    '05_custom_regimes.ipynb': [
+        ('md', '''# Build your own macro regimes, point in time
+
+Stack any indicators into regimes, see how each asset did in each one, turn it into an allocation, and get an
+alert when the regime changes. Everything uses the numbers **as they were published at the time**; the same regimes
+show up in the web builder at https://algovex.ai/regimes.'''),
+        ('code', SETUP + '''
+from algovex import indicator, market'''),
+        ('md', '## 1. Inflation × labour market, since 1990'),
+        ('code', '''r = (av.new_regime(start="1990-01-01")
+       .threshold("Inflation", indicator("us-cpi-yoy"), cuts=[3], labels=["Low", "High"])
+       .direction("Labour", indicator("us-unemployment-rate"), window=3, labels=["Improving", "Worsening"]))
+res = r.apply(["^GSPC", "SPY", "TLT", "GLD"])
+res'''),
+        ('code', '''# Next month's return in each regime: annual return, vol, Sharpe, hit rate, drawdown, t-stats
+res.stats[["periods", "annual_return", "annual_vol", "sharpe", "hit_rate", "max_drawdown", "vs_rest_t", "significant"]]'''),
+        ('code', '''res.transitions.round(2)   # P(next month's regime | this month's)'''),
+        ('code', '''# What SPY did around each switch (0 = the month the new regime was first known)
+res.around_switches("SPY").round(1)'''),
+        ('code', '''res.plot("SPY")
+plt.tight_layout()'''),
+        ('md', '''## 2. How much does revised data flatter it?
+
+The same regime on today's revised numbers: the usual backtest. The gap is pure look-ahead.'''),
+        ('code', '''rev = av.run_regime({**r.spec, "timing": "revised", "assets": ["SPY"]})
+pit = res.stats.loc["SPY", "annual_return"]
+pd.DataFrame({"as known then": pit, "revised data": rev.stats.loc["SPY", "annual_return"]})'''),
+        ('md', '## 3. An HMM on several variables (fitted only on data known at each date)'),
+        ('code', '''hmm = av.new_regime(start="1995-01-01").hmm(
+    "Macro", [indicator("us-cpi-yoy"), indicator("us-unemployment-rate", "change", 6), market("^VIX")], states=3)
+hmm_res = hmm.apply(["SPY", "TLT"])
+hmm_res.share, hmm_res.current'''),
+        ('md', '## 4. Turn it into an allocation, save it, and get alerts'),
+        ('code', '''r.allocate({"Low · Improving": "SPY", "Low · Worsening": {"SPY": 0.6, "TLT": 0.4},
+            "High · Improving": {"SPY": 0.5, "GLD": 0.5}, "High · Worsening": {"GLD": 0.6, "TLT": 0.4}}, cost_bps=5)
+alloc = r.apply(["SPY", "TLT", "GLD"])
+pd.DataFrame({k: alloc.allocation[k] for k in ("strategy", "benchmark", "equal_weight")}).T'''),
+        ('code', '''alloc.allocation_curves.plot(logy=True, figsize=(11, 4), title="Allocation vs buy and hold (growth of 100)")
+plt.tight_layout()'''),
+        ('code', '''# Saved regimes appear in the web app too; alerts=True emails you when the regime changes
+r.save("Inflation x labour (notebook)", alerts=True)
+av.regimes()[["id", "name", "current_regime", "created_via"]]'''),
+        ('code', '''# What the regime history looked like on a past date (only data published by then)
+r.series(as_of="2020-03-31").tail()'''),
+    ],
 }
 
 
@@ -284,8 +329,11 @@ def cell(kind, source):
     return {'cell_type': 'code', 'metadata': {}, 'execution_count': None, 'outputs': [], 'source': lines}
 
 
-def build():
+def build(names=None):
+    """Write the notebooks (only `names` when given: rebuilding a notebook drops its executed outputs)."""
     for name, cells in NOTEBOOKS.items():
+        if names and name not in names:
+            continue
         nb = {'cells': [cell(k, s) for k, s in cells], 'nbformat': 4, 'nbformat_minor': 5,
               'metadata': {'kernelspec': {'display_name': 'Python 3', 'language': 'python', 'name': 'python3'},
                            'language_info': {'name': 'python'}}}
@@ -294,4 +342,5 @@ def build():
 
 
 if __name__ == '__main__':
-    build()
+    import sys
+    build(sys.argv[1:] or None)

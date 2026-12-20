@@ -8,7 +8,9 @@ backtests, as pandas DataFrames.
     panel = av.panel(["us-cpi-mom", "us-nonfarm-payrolls"], start="2019-01-01", prices=["EURUSD", "SPY"])
 """
 import io
+import json
 import os
+import sys
 import time
 from datetime import date, datetime, timedelta
 
@@ -18,10 +20,33 @@ import requests
 from . import __version__
 from .backtest import Backtest
 from .errors import AlgovexError, AuthenticationError, NotFound, PermissionDenied, RateLimited
+from .regimes import Regime, RegimeResult
 
 DEFAULT_BASE_URL = 'https://algovex.ai/api'
 CALENDAR_CHUNK_DAYS = 400  # the calendar endpoint's longest range per request
 IDS_PER_REQUEST = 100
+BROWSER_CONFIG = '/drive/.algovex.json'  # written by the algovex.ai/lab page: {"api_key": ..., "base_url": ...}
+
+
+def _utc(values):
+    """ISO timestamps to UTC datetimes; the API's may or may not carry microseconds, which pandas 2+ won't mix
+    unless told the format is ISO 8601 (pandas 1.x reads them either way)."""
+    try:
+        return pd.to_datetime(values, utc=True, format='ISO8601')
+    except (TypeError, ValueError):
+        return pd.to_datetime(values, utc=True)
+
+
+def _browser_config():
+    """In the in-browser notebook at algovex.ai/lab (Pyodide), the page leaves the signed-in user's lab key in a
+    hidden file next to the notebooks, so `algovex.Client()` works there with no key in the notebook itself."""
+    if sys.platform != 'emscripten':
+        return {}
+    try:
+        with open(BROWSER_CONFIG) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
 
 
 def _date(value):
@@ -46,7 +71,7 @@ def _frame(rows, dates=(), datetimes=()):
             df[col] = pd.to_datetime(df[col])
     for col in datetimes:
         if col in df:
-            df[col] = pd.to_datetime(df[col], utc=True)
+            df[col] = _utc(df[col])
     return df
 
 
@@ -63,16 +88,19 @@ class Client:
     """
 
     def __init__(self, api_key=None, base_url=None, timeout=60, max_retries=3, session=None):
-        self.api_key = api_key or os.environ.get('ALGOVEX_API_KEY')
+        browser = {} if api_key or os.environ.get('ALGOVEX_API_KEY') else _browser_config()
+        self.api_key = api_key or os.environ.get('ALGOVEX_API_KEY') or browser.get('api_key')
         if not self.api_key:
             raise AuthenticationError(401, 'No API key: pass api_key=... or set ALGOVEX_API_KEY. '
                                            'Create one at https://algovex.ai/data-api.')
-        self.base_url = (base_url or os.environ.get('ALGOVEX_BASE_URL') or DEFAULT_BASE_URL).rstrip('/')
+        self.base_url = (base_url or os.environ.get('ALGOVEX_BASE_URL') or browser.get('base_url')
+                         or DEFAULT_BASE_URL).rstrip('/')
         self.timeout = timeout
         self.max_retries = max_retries
         self.session = session or requests.Session()
-        self.session.headers.update({'Authorization': f'Bearer {self.api_key}',
-                                     'User-Agent': f'algovex-python/{__version__}'})
+        self.session.headers.update({'Authorization': f'Bearer {self.api_key}'})
+        if sys.platform != 'emscripten':  # browsers refuse a custom User-Agent
+            self.session.headers['User-Agent'] = f'algovex-python/{__version__}'
         self.rate_limit = {}  # X-RateLimit-* headers from the last response
 
     def __repr__(self):
@@ -238,7 +266,7 @@ class Client:
                 df[col] = pd.to_datetime(df[col])
         for col in RELEASE_DATETIMES:
             if col in df:
-                df[col] = pd.to_datetime(df[col], utc=True)
+                df[col] = _utc(df[col])
         return df
 
     def usage(self):
@@ -373,3 +401,191 @@ class Client:
 
     def delete_study(self, study_id):
         self.request('DELETE', f'/macro/v1/studies/{int(study_id)}/')
+
+    # ── regime builder (same saved list as https://algovex.ai/regimes) ─────
+
+    def new_regime(self, frequency='monthly', start=None, end=None, timing='point_in_time', assets=None):
+        """Start a custom regime: chain .threshold() / .quantile() / .trend() / .direction() / .hmm() / .cluster() /
+        .preset(), then .apply(assets) or .save(name). timing='revised' uses today's revised data (to measure the
+        look-ahead the usual backtest has)."""
+        return Regime(self, frequency=frequency, start=_date(start), end=_date(end), timing=timing, assets=assets)
+
+    def run_regime(self, spec=None, regime_id=None):
+        """Run a regime spec (dict or Regime) or a saved regime by id. Returns a RegimeResult."""
+        if isinstance(spec, Regime):
+            spec = spec.spec
+        body = {'regime_id': int(regime_id)} if regime_id is not None else {'spec': spec}
+        out = self.request('POST', '/macro/v1/regimes/run/', json=body)
+        return RegimeResult(out['result'], out['spec'])
+
+    def regimes(self):
+        """Your saved regimes, whether built in the web app or here: id, name, current_regime, created_via, ..."""
+        df = pd.DataFrame(self.get('/macro/v1/regimes/')['data'])
+        return df.drop(columns=['spec'], errors='ignore')
+
+    def regime(self, regime_id):
+        """A saved regime as a Regime you can .apply(), change and .save() again."""
+        data = self.get(f'/macro/v1/regimes/{int(regime_id)}/', result=0)['data']
+        return Regime(self, spec=data['spec'], regime_id=data['id'], name=data['name'])
+
+    def regime_changes(self, regime_id):
+        """Changes of a saved regime found by the daily/after-release checks, newest first."""
+        data = self.get(f'/macro/v1/regimes/{int(regime_id)}/', result=0)['data']
+        df = pd.DataFrame(data.get('changes') or [])
+        for col in ('as_of',):
+            if col in df:
+                df[col] = pd.to_datetime(df[col])
+        if 'detected_at' in df:
+            df['detected_at'] = _utc(df['detected_at'])
+        return df
+
+    def regime_alerts(self, regime_id, email=None, webhook=None):
+        """Turn a saved regime's change alerts on/off (email + in-app; webhook needs Pro + Data)."""
+        flags = {k: v for k, v in (('email', email), ('webhook', webhook)) if v is not None}
+        return self.request('PATCH', f'/macro/v1/regimes/{int(regime_id)}/', params={'result': 0},
+                            json={'alerts': flags})['data']['alerts']
+
+    def delete_regime(self, regime_id):
+        self.request('DELETE', f'/macro/v1/regimes/{int(regime_id)}/')
+
+    def regime_catalog(self):
+        """What regimes can be built from: indicators, built-in regimes, market symbols, your series and plan limits."""
+        return self.get('/macro/v1/regimes/catalog/')
+
+    def upload_series(self, name, data, kind='variable'):
+        """Upload your own series for the regime builder: kind='variable' (to build regimes from), 'prices' or
+        'returns' (% per period, to test). `data`: a pandas Series indexed by date (the date each value was known),
+        a two-column DataFrame, or [(date, value), ...]. Private to you. Returns the new series' id."""
+        if isinstance(data, pd.DataFrame):
+            data = data.set_index(data.columns[0])[data.columns[1]] if data.shape[1] == 2 else data.iloc[:, 0]
+        if isinstance(data, pd.Series):
+            points = [[_date(pd.Timestamp(d)), float(v)] for d, v in data.dropna().items()]
+        else:
+            points = [[_date(d), float(v)] for d, v in data]
+        out = self.request('POST', '/macro/v1/regimes/series/', json={'name': name, 'kind': kind, 'points': points})
+        return out['data']['id']
+
+    def my_series(self):
+        """Your uploaded series (id, name, kind, points, first_date, last_date)."""
+        return pd.DataFrame(self.get('/macro/v1/regimes/series/')['data'])
+
+    def delete_series(self, series_id):
+        self.request('DELETE', f'/macro/v1/regimes/series/{int(series_id)}/')
+
+    # ── research tools (same as https://algovex.ai/tools) ──────────────────
+
+    def check_lookahead(self, data, mapping):
+        """Check feature columns for look-ahead against our point-in-time history.
+
+        data: a DataFrame indexed by date (the day each value would have been used), one column per feature, or
+        {name: Series}. mapping: {column: indicator code}. Returns a DataFrame, one row per column: verdict (clean,
+        lookahead, revised, unmatched), counts of ok / stale / revised / future / unmatched values, median days
+        early; the per-column examples are in .attrs['examples']."""
+        if isinstance(data, pd.Series):
+            data = data.to_frame()
+        if isinstance(data, dict):
+            data = pd.DataFrame(data)
+        columns = {}
+        for name in mapping:
+            col = data[name].dropna()
+            columns[name] = [[_date(pd.Timestamp(d)), float(v)] for d, v in col.items()]
+        body = self.request('POST', '/macro/v1/lookahead/', json={'columns': columns, 'mapping': mapping})['data']
+        rows, examples = [], {}
+        for name, r in body.items():
+            if 'error' in r:
+                rows.append({'column': name, 'verdict': 'error', 'summary': r['error']})
+                continue
+            examples[name] = pd.DataFrame(r.get('examples') or [])
+            rows.append({'column': name, 'indicator': r['indicator'], 'verdict': r['verdict'], 'summary': r['summary'],
+                         'checked': r['checked'], **r['counts'], 'median_days_early': r['median_days_early'],
+                         'matched_as': r['matched_as']})
+        df = pd.DataFrame(rows).set_index('column')
+        df.attrs['examples'] = examples
+        return df
+
+    def features(self, indicators=None, set=None, start=None, end=None, freq='monthly', regimes=None):
+        """Point-in-time feature table, one row per date: for each indicator its value as known that day, __chg,
+        __surprise_z, __days_since, __days_to_next; regimes=[saved ids] adds regime_<id>. set: us_core,
+        us_inflation or us_labour."""
+        body = self.get('/macro/v1/features/', indicator=_csv([indicators] if isinstance(indicators, str) else indicators),
+                        set=set, start=_date(start), end=_date(end), freq=freq,
+                        regimes=_csv(regimes) if regimes else None)
+        df = pd.DataFrame(body['data'], columns=body['columns'])
+        if not df.empty:
+            df['date'] = pd.to_datetime(df['date'])
+            df = df.set_index('date')
+        df.attrs['meta'] = body['meta']
+        return df
+
+    def revisions(self, indicator, start=None):
+        """How much an indicator's first print gets revised: one row per period (published, first, m1, m3, m12,
+        latest, revision, settled_days); the summary (bias + t-stat, typical size, share up/down, how much is done
+        after 1/3/12 months, by year) is in .attrs['summary']."""
+        body = self.get('/macro/v1/revisions/', indicator=indicator, start=_date(start))
+        df = _frame(body['data'], dates=('period', 'published'))
+        if not df.empty:
+            df = df.set_index('period')
+        df.attrs['summary'] = body['summary']
+        df.attrs['meta'] = body['meta']
+        return df
+
+    def surprises(self, indicator, start=None):
+        """Every release's surprise vs consensus, market (prediction-market implied), model (our forecast), previous
+        and market_else_consensus: columns <benchmark>, surprise_<benchmark>, z_<benchmark> (z scaled by earlier
+        surprises only). Summary (beat %, bias + t-stat, typical miss, closest benchmark) in .attrs['summary']."""
+        body = self.get('/macro/v1/surprises/', indicator=indicator, start=_date(start))
+        df = _frame(body['data'], dates=('release_date', 'period'))
+        if not df.empty:
+            df = df.set_index('release_date')
+        df.attrs['summary'] = body['summary']
+        return df
+
+    def expectations(self, indicator, release=None):
+        """Prediction-market expectations before each release: market-implied value at t48h, t24h, t4h, t1h, close vs
+        consensus and actual (DataFrame by release_date; summary incl. the 24h drift test in .attrs['summary']).
+        release=<release_id> also returns that release's full pre-release path in .attrs['path']."""
+        body = self.get('/macro/v1/expectations/', indicator=indicator, release=release)
+        df = _frame(body['data'], dates=('release_date',))
+        if not df.empty:
+            df = df.set_index('release_date')
+        df.attrs['summary'] = body['summary']
+        if body.get('path'):
+            p = body['path']
+            df.attrs['path'] = pd.Series([v for _, v in p['points']], index=_utc([t for t, _ in p['points']]),
+                                         name='implied')
+        return df
+
+    def brief(self, date=None, tz='America/New_York', importance='medium', country=None):
+        """The pre-release brief for a day: one row per release (consensus, market_implied, p_above_consensus,
+        forecast, previous, notes, ...); the full JSON per release in .attrs['releases'] (history, scenarios,
+        event_risk) and the whole day as Markdown in .attrs['markdown'] (print it, or paste it into notes)."""
+        body = self.get('/macro/v1/brief/', date=_date(date), tz=tz, importance=importance, country=_csv(country))
+        cols = ('scheduled_at', 'country', 'indicator', 'name', 'importance', 'consensus', 'market_implied',
+                'p_above_consensus', 'p_below_consensus', 'forecast', 'previous', 'actual', 'notes')
+        rows = [{k: r.get(k) for k in cols} for r in body['releases']]
+        df = _frame(rows, datetimes=('scheduled_at',)) if rows else pd.DataFrame(columns=list(cols))  # a quiet day
+        df.attrs['releases'] = body['releases']
+        df.attrs['markdown'] = body.get('markdown', '')
+        return df
+
+    # ── notebook templates (same as "Open as notebook" on the site) ───────
+
+    def template(self, name, path=None, **params):
+        """Write a ready-to-run notebook: name = regime (regime_id=7, or spec=...), revisions / surprises /
+        expectations (indicator=...), lookahead, features (set=, indicators=[...], regimes=[...]) or brief (date=).
+        Returns the path written (default: the server's file name in the current directory)."""
+        import json as _json
+        from pathlib import Path
+        if 'spec' in params or 'regime' in params:
+            spec = params.pop('regime', None)
+            spec = params.pop('spec', None) or (spec.spec if hasattr(spec, 'spec') else spec)
+            resp = self.request('POST', f'/macro/v1/notebooks/{name}/', json={'params': {**params, 'spec': spec}},
+                                raw=True)
+        else:
+            q = {k: (_csv(v) if isinstance(v, (list, tuple)) else v) for k, v in params.items()}
+            resp = self.request('GET', f'/macro/v1/notebooks/{name}/', params=q, raw=True)
+        disposition = resp.headers.get('Content-Disposition', '')
+        default = disposition.split('filename="')[-1].rstrip('"') if 'filename="' in disposition else f'{name}.ipynb'
+        out = Path(path or default)
+        out.write_text(_json.dumps(resp.json(), indent=1, ensure_ascii=False))
+        return str(out)

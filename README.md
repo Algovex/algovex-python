@@ -74,6 +74,29 @@ av.study(s["id"])         # market vs consensus vs our forecast, calibration, ne
 | `scanner(days=14)` | upcoming priced releases: consensus, market-implied, forecast, gap, P(above/below consensus), past hit rate |
 | `create_study(indicators, name=, since=, notify=)`, `studies()`, `study(id)`, `delete_study(id)` | saved studies |
 
+## Custom regimes
+
+Split history by any variables, stack the splits, and see how assets did in each regime, on data as it was known at
+the time. The same saved list as the web builder at https://algovex.ai/regimes.
+
+```python
+from algovex import indicator, market
+
+r = (av.new_regime(start="1990-01-01")
+       .threshold("Inflation", indicator("us-cpi-yoy"), cuts=[3], labels=["Low", "High"])
+       .hmm("Risk", [market("^VIX"), market("SPY", "pct_change", 12)], states=2))
+res = r.apply(["SPY", "TLT", "GLD"])
+res.stats          # asset x regime: annual return, vol, Sharpe, hit rate, drawdown, t-stats, forward returns
+res.timeline       # the regime on each date
+res.transitions    # P(next regime | this regime)
+r.save("Inflation x risk")
+
+av.regimes()                  # saved in the web app or here
+av.regime(7).apply()          # re-run on fresh data
+fund = av.upload_series("My fund", returns_series, kind="returns")
+av.regime(7).apply(["SPY", f"user:{fund}"])
+```
+
 ## Live signals at release time
 
 When an economic release a strategy trades on comes out, we run the strategy on live bars and send each trade it
