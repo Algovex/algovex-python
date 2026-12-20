@@ -7,12 +7,15 @@ backtests, as pandas DataFrames.
     cpi = av.releases("us-cpi-mom", start="2019-01-01")
     panel = av.panel(["us-cpi-mom", "us-nonfarm-payrolls"], start="2019-01-01", prices=["EURUSD", "SPY"])
 """
+import hashlib
 import io
 import json
 import os
 import sys
 import time
-from datetime import date, datetime, timedelta
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 
 import pandas as pd
 import requests
@@ -25,6 +28,7 @@ from .regimes import Regime, RegimeResult
 DEFAULT_BASE_URL = 'https://algovex.ai/api'
 CALENDAR_CHUNK_DAYS = 400  # the calendar endpoint's longest range per request
 IDS_PER_REQUEST = 100
+DEFAULT_CACHE_TTL = 12 * 3600  # seconds; answers for a past as_of never change and are kept
 BROWSER_CONFIG = '/drive/.algovex.json'  # written by the algovex.ai/lab page: {"api_key": ..., "base_url": ...}
 
 
@@ -85,9 +89,13 @@ class Client:
     api_key: an `avx_...` key from https://algovex.ai/data-api (default: the ALGOVEX_API_KEY environment variable).
     max_retries: times to wait and retry when the per-minute request limit is hit (daily and backtest limits
     are raised as RateLimited straight away).
+    cache: True (~/.cache/algovex) or a directory to keep GET answers on disk, so rerunning a notebook doesn't
+    spend requests: kept `cache_ttl` seconds (default 12 h; None = forever), and for good when the request asks
+    for a past as_of (that answer can't change). av.clear_cache() empties it.
     """
 
-    def __init__(self, api_key=None, base_url=None, timeout=60, max_retries=3, session=None):
+    def __init__(self, api_key=None, base_url=None, timeout=60, max_retries=3, session=None, cache=None,
+                 cache_ttl=DEFAULT_CACHE_TTL):
         browser = {} if api_key or os.environ.get('ALGOVEX_API_KEY') else _browser_config()
         self.api_key = api_key or os.environ.get('ALGOVEX_API_KEY') or browser.get('api_key')
         if not self.api_key:
@@ -102,6 +110,13 @@ class Client:
         if sys.platform != 'emscripten':  # browsers refuse a custom User-Agent
             self.session.headers['User-Agent'] = f'algovex-python/{__version__}'
         self.rate_limit = {}  # X-RateLimit-* headers from the last response
+        self._as_of = None  # set by `with av.as_of(day):`
+        self.cache_dir = None
+        if cache:
+            self.cache_dir = Path(cache if isinstance(cache, (str, Path)) else
+                                  os.environ.get('ALGOVEX_CACHE_DIR') or Path.home() / '.cache' / 'algovex')
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.cache_ttl = cache_ttl
 
     def __repr__(self):
         return f'<algovex.Client {self.base_url}>'
@@ -113,6 +128,9 @@ class Client:
         JSON (or the response itself with raw=True). Errors raise AlgovexError subclasses."""
         params = {k: v for k, v in (params or {}).items() if v is not None}
         url = self.base_url + path
+        cached = self._cache_get(method, url, params)
+        if cached is not None:
+            return cached if raw else cached.json()
         for attempt in range(self.max_retries + 1):
             resp = self.session.request(method, url, params=params, json=json, timeout=self.timeout)
             self.rate_limit = {k: v for k, v in resp.headers.items() if k.lower().startswith('x-ratelimit')}
@@ -124,7 +142,68 @@ class Client:
             self._raise(resp)
         if resp.status_code == 204:
             return None
+        self._cache_put(method, url, params, resp)
         return resp if raw else resp.json()
+
+    # ── local cache (SDK-1) ───────────────────────────────────────────────
+
+    def _cache_file(self, url, params):
+        key = json.dumps([url, sorted(params.items())], default=str)
+        return self.cache_dir / (hashlib.sha256(key.encode()).hexdigest() + '.json')
+
+    def _cache_get(self, method, url, params):
+        if self.cache_dir is None or method != 'GET':
+            return None
+        f = self._cache_file(url, params)
+        try:
+            entry = json.loads(f.read_text())
+        except (OSError, ValueError):
+            return None
+        if not entry.get('forever') and self.cache_ttl is not None and time.time() - entry['at'] > self.cache_ttl:
+            return None
+        return _CachedResponse(entry['text'], entry.get('headers', {}))
+
+    def _cache_put(self, method, url, params, resp):
+        if self.cache_dir is None or method != 'GET' or resp.status_code != 200 or '/usage/' in url \
+                or '/backtests/' in url or '/updates/' in url:
+            return
+        as_of = params.get('as_of')
+        forever = bool(as_of) and str(as_of) < (date.today() - timedelta(days=1)).isoformat()
+        entry = {'at': time.time(), 'forever': forever, 'text': resp.text,
+                 'headers': {k: v for k, v in resp.headers.items() if k.lower() == 'content-disposition'}}
+        try:
+            self._cache_file(url, params).write_text(json.dumps(entry))
+        except OSError:
+            pass
+
+    def clear_cache(self):
+        """Delete every cached answer; returns how many."""
+        if self.cache_dir is None:
+            return 0
+        files = list(self.cache_dir.glob('*.json'))
+        for f in files:
+            f.unlink(missing_ok=True)
+        return len(files)
+
+    # ── as of a past date (SDK-2) ─────────────────────────────────────────
+
+    @contextmanager
+    def as_of(self, day):
+        """`with av.as_of("2023-06-01"):` every call inside sees that day's view: series() as it stood then,
+        and releases / calendar / panel / odds / surprise index / features / surprises / blackouts end that day.
+        (revisions() still shows how each period was revised later: that's its job.)"""
+        previous, self._as_of = self._as_of, _date(day)
+        try:
+            yield self
+        finally:
+            self._as_of = previous
+
+    def _end(self, end):
+        """`end`, cut to the as_of day inside `with av.as_of(...)`."""
+        end = _date(end)
+        if self._as_of is None:
+            return end
+        return self._as_of if end is None or end > self._as_of else end
 
     def get(self, path, **params):
         return self.request('GET', path, params=params)
@@ -157,8 +236,9 @@ class Client:
         """Scheduled and past releases between two dates (New York dates, end inclusive). Long ranges are fetched
         in 400-day pieces."""
         params = {'country': _csv(country), 'importance': importance}
+        end = self._end(end)
         if not (start and end):
-            body = self.get('/macro/v1/calendar/', start=_date(start), end=_date(end), **params)
+            body = self.get('/macro/v1/calendar/', start=_date(start), end=self._end(end), **params)
             return _frame(body['data'], RELEASE_DATES, RELEASE_DATETIMES)
         lo, hi = pd.Timestamp(_date(start)).date(), pd.Timestamp(_date(end)).date()
         rows, seen = [], set()
@@ -174,7 +254,7 @@ class Client:
     def releases(self, indicator, start=None, end=None, kind='initial'):
         """Release history: first prints as published on the day, consensus, our forecast, prediction-market
         implied values and surprises. `indicator` is one code or a list (up to 20). Follows pagination."""
-        params = {'indicator': _csv(indicator), 'start': _date(start), 'end': _date(end), 'kind': kind}
+        params = {'indicator': _csv(indicator), 'start': _date(start), 'end': self._end(end), 'kind': kind}
         rows, seen = [], set()
         while True:
             body = self.get('/macro/v1/releases/', **params)
@@ -215,7 +295,8 @@ class Client:
     def series(self, indicator, as_of=None, start=None, end=None):
         """The indicator's values by period exactly as they stood at the end of `as_of` (default today), before
         any later revisions. Returns a pandas Series indexed by period."""
-        body = self.get(f'/macro/v1/series/{indicator}/', as_of=_date(as_of), start=_date(start), end=_date(end))
+        body = self.get(f'/macro/v1/series/{indicator}/', as_of=_date(as_of) or self._as_of, start=_date(start),
+                        end=self._end(end))
         points = body['data']
         s = pd.Series([p['value'] for p in points], index=pd.to_datetime([p['period'] for p in points]),
                       name=indicator, dtype='float64')
@@ -235,7 +316,7 @@ class Client:
         reactions: add our measured intraday moves on each release row (rx_<asset>_5m, _30m, _60m, _close).
         """
         resp = self.request('GET', '/macro/v1/panel/', raw=True, params={
-            'indicator': _csv(indicators), 'start': _date(start), 'end': _date(end), 'freq': freq,
+            'indicator': _csv(indicators), 'start': _date(start), 'end': self._end(end), 'freq': freq,
             'prices': _csv(prices), 'reactions': 1 if reactions else None, 'output': 'csv'})
         df = pd.read_csv(io.StringIO(resp.text))
         for col in ('date', 'period', 'release_date', 'release_period'):
@@ -246,14 +327,14 @@ class Client:
     def odds_history(self, indicator, start=None, end=None, venue=None):
         """Every stored prediction-market snapshot before each release (Kalshi / Polymarket): implied median,
         probability-weighted expectation and the outcome buckets (a list of {label, lo, hi, prob} per row)."""
-        body = self.get(f'/macro/v1/odds-history/{indicator}/', start=_date(start), end=_date(end), venue=venue)
+        body = self.get(f'/macro/v1/odds-history/{indicator}/', start=_date(start), end=self._end(end), venue=venue)
         return _frame(body['data'], ('release_date',), ('scheduled_at', 'at'))
 
     def surprise_index(self, country='US', kind='growth', basis='model', start=None, end=None):
         """Daily surprise index: kind 'growth' or 'inflation'; basis 'model' (vs our forecasts) or 'markets'
         (vs prediction-market expectations, consensus where unpriced)."""
         body = self.get('/macro/v1/surprise-index/', country=country, kind=kind, basis=basis,
-                        start=_date(start), end=_date(end))
+                        start=_date(start), end=self._end(end))
         return _frame(body['data'], ('date',))
 
     def bulk_releases(self, country=None, indicator=None, kind='all'):
@@ -508,7 +589,7 @@ class Client:
         __surprise_z, __days_since, __days_to_next; regimes=[saved ids] adds regime_<id>. set: us_core,
         us_inflation or us_labour."""
         body = self.get('/macro/v1/features/', indicator=_csv([indicators] if isinstance(indicators, str) else indicators),
-                        set=set, start=_date(start), end=_date(end), freq=freq,
+                        set=set, start=_date(start), end=self._end(end), freq=freq,
                         regimes=_csv(regimes) if regimes else None)
         df = pd.DataFrame(body['data'], columns=body['columns'])
         if not df.empty:
@@ -537,6 +618,8 @@ class Client:
         df = _frame(body['data'], dates=('release_date', 'period'))
         if not df.empty:
             df = df.set_index('release_date')
+            if self._as_of:
+                df = df[df.index <= pd.Timestamp(self._as_of)]
         df.attrs['summary'] = body['summary']
         return df
 
@@ -568,6 +651,108 @@ class Client:
         df.attrs['markdown'] = body.get('markdown', '')
         return df
 
+    def next_releases(self, asset=None, days=14, country=None, importance='medium'):
+        """Upcoming releases; with asset (spx, ust, gold, usdjpy, eurusd, gbpusd, usdcad, audusd, or SPY/TLT/GLD/
+        JPY/...) only those from the countries that move it, ranked by its typical absolute move 30 minutes after
+        past releases (move_median_30m, move_p90_30m, move_n; event studies)."""
+        body = self.get('/macro/v1/next-releases/', asset=asset, days=days, country=_csv(country), importance=importance)
+        rows = []
+        for r in body['releases']:
+            move = r.pop('typical_move_30m', None) or {}
+            rows.append({**r, 'move_median_30m': move.get('median_abs'), 'move_p90_30m': move.get('p90_abs'),
+                         'move_n': move.get('n')})
+        df = _frame(rows, datetimes=('scheduled_at',))
+        df.attrs['asset'] = body['asset']
+        return df
+
+    def blackouts(self, indicators, start=None, end=None, before=30, after=60):
+        """Time windows around releases (`before`/`after` minutes of the scheduled time), merged where they
+        overlap: DataFrame start, end (UTC), indicators. Pass it to algovex.blackout(df, windows)."""
+        body = self.get('/macro/v1/blackouts/', indicator=_csv(indicators), start=_date(start), end=self._end(end),
+                        before=before, after=after)
+        df = pd.DataFrame(body['windows'], columns=['start', 'end', 'indicators'])
+        for col in ('start', 'end'):
+            df[col] = _utc(df[col])
+        return df
+
+    def compare(self, indicators, start=None):
+        """Like-for-like releases across countries by reference period: columns (indicator, field) with field in
+        actual, consensus, surprise, surprise_z, release_date, days_after_period. .attrs['pairs'] has the pairwise
+        correlations of first prints and surprises; .attrs['indicators'] the median publication lag."""
+        body = self.get('/macro/v1/compare/', indicator=_csv(indicators), start=_date(start))
+        fields = ('actual', 'consensus', 'surprise', 'surprise_z', 'release_date', 'days_after_period')
+        codes = [i['indicator'] for i in body['indicators']]
+        records = {}
+        for row in body['data']:
+            if self._as_of and row['period'] > self._as_of:
+                continue
+            rec = {}
+            for c in codes:
+                v = row.get(c) or {}
+                if self._as_of and v.get('release_date') and v['release_date'] > self._as_of:
+                    v = {}
+                for f in fields:
+                    rec[(c, f)] = v.get(f)
+            records[row['period']] = rec
+        df = pd.DataFrame.from_dict(records, orient='index')
+        if not df.empty:
+            df.columns = pd.MultiIndex.from_tuples(df.columns, names=['indicator', 'field'])
+            df.index = pd.to_datetime(df.index)
+            df.index.name = 'period'
+        df.attrs['pairs'] = pd.DataFrame(body['pairs'])
+        df.attrs['indicators'] = pd.DataFrame(body['indicators'])
+        return df
+
+    def market_venues(self, indicator=None, days=14, min_steps=1):
+        """Kalshi vs Polymarket: closing odds against released first prints, one row per venue (releases,
+        median_abs_miss_steps, exact_rate, prob_on_print, favorite_rate, brier). .attrs: head_to_head (dict),
+        by_indicator (DataFrame), mismatches (upcoming releases where the venues' implied values differ by at least
+        min_steps reporting steps)."""
+        body = self.get('/macro/v1/market-venues/', indicator=indicator, days=days, min_steps=min_steps)
+        sc = body['scorecard']
+        df = pd.DataFrame.from_dict(sc['venues'], orient='index')
+        df.index.name = 'venue'
+        df.attrs['head_to_head'] = sc['head_to_head']
+        df.attrs['by_indicator'] = pd.json_normalize(sc.get('by_indicator', []))
+        mm = [{'release_id': m['release_id'], 'indicator': m['indicator'], 'name': m['name'],
+               'scheduled_at': m['scheduled_at'], 'consensus': m['consensus'], 'kalshi': m['kalshi']['implied'],
+               'polymarket': m['polymarket']['implied'], 'gap': m['gap'], 'gap_steps': m['gap_steps']}
+              for m in body['mismatches']['releases']]
+        df.attrs['mismatches'] = _frame(mm, datetimes=('scheduled_at',))
+        return df
+
+    # ── release callbacks (SDK-4; polls /v1/updates, no socket yet) ───────
+
+    def watch(self, callback, indicators=None, interval=5, since=None, timeout=None):
+        """Call `callback(release)` (a dict, as in updates()) for each release captured from now on, optionally only
+        for `indicators`. Polls every `interval` seconds (min 2; each poll is one request) until `timeout` seconds
+        pass or Ctrl-C. Returns how many releases it handled. Our captures land a few seconds after the agency
+        publishes, so a 5-second poll adds ~2.5 s on average."""
+        codes = {indicators} if isinstance(indicators, str) else set(indicators or [])
+        interval = max(2.0, float(interval))
+        seen, handled = set(), 0
+        started = time.monotonic()
+        if since is None:
+            since = datetime.now(timezone.utc).isoformat()
+        try:
+            while timeout is None or time.monotonic() - started < timeout:
+                body = self.get('/macro/v1/updates/', since=since.isoformat() if isinstance(since, datetime) else since)
+                for r in body['data']:
+                    if r['id'] in seen or (codes and r.get('indicator') not in codes):
+                        continue
+                    seen.add(r['id'])
+                    callback(r)
+                    handled += 1
+                since = body['meta']['server_time']
+                time.sleep(interval)
+        except KeyboardInterrupt:
+            pass
+        return handled
+
+    def on_release(self, indicator, callback, **kwargs):
+        """watch() for one indicator (or a list): av.on_release("us-cpi-mom", lambda r: print(r["actual"]))."""
+        return self.watch(callback, indicators=indicator, **kwargs)
+
     # ── notebook templates (same as "Open as notebook" on the site) ───────
 
     def template(self, name, path=None, **params):
@@ -589,3 +774,39 @@ class Client:
         out = Path(path or default)
         out.write_text(_json.dumps(resp.json(), indent=1, ensure_ascii=False))
         return str(out)
+
+
+class _CachedResponse:
+    """What request(raw=True) returns for an answer read from the local cache."""
+    status_code = 200
+
+    def __init__(self, text, headers):
+        self.text = text
+        self.headers = headers
+
+    def json(self):
+        return json.loads(self.text)
+
+
+def blackout(df, windows, mode='drop', column='blackout', on=None):
+    """Apply release windows (from Client.blackouts) to a DataFrame indexed by time (or with a time column `on`):
+    mode='drop' removes rows inside a window, 'keep' keeps only those, 'flag' adds a boolean `column`. Naive times
+    are read as UTC."""
+    times = pd.DatetimeIndex(df[on] if on else df.index)
+    times = times.tz_localize('UTC') if times.tz is None else times.tz_convert('UTC')
+    starts = pd.DatetimeIndex(windows['start']).tz_convert('UTC') if len(windows) else pd.DatetimeIndex([], tz='UTC')
+    ends = pd.DatetimeIndex(windows['end']).tz_convert('UTC') if len(windows) else pd.DatetimeIndex([], tz='UTC')
+    order = starts.argsort()
+    starts, ends = starts[order], ends[order]
+    idx = starts.searchsorted(times, side='right') - 1
+    inside = (idx >= 0) & (times <= ends[idx.clip(min=0)] if len(ends) else False)
+    inside = pd.Series(inside, index=df.index).astype(bool) if len(ends) else pd.Series(False, index=df.index)
+    if mode == 'flag':
+        out = df.copy()
+        out[column] = inside.values
+        return out
+    if mode == 'keep':
+        return df[inside.values]
+    if mode == 'drop':
+        return df[~inside.values]
+    raise ValueError("mode: 'drop', 'keep' or 'flag'")

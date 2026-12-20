@@ -117,6 +117,23 @@ av.signals()             # the latest signals: action, price, bar_close, the rel
 Pro: 3 strategies on signals, Pro + Data: 20. The strategy needs a Macro block (e.g. the "Trade the CPI surprise"
 library strategies).
 
+## Research shortcuts (0.4.0)
+
+```python
+with av.as_of("2023-06-01"):                 # every call sees that day's view
+    cpi = av.series("us-cpi-mom")
+    hist = av.releases("us-cpi-mom", start="2019-01-01")
+
+av.next_releases("usdjpy")                   # what's coming that moves USD/JPY, biggest typical move first
+w = av.blackouts(["us-cpi-mom", "us-nonfarm-payrolls"], start="2024-01-01", before=30, after=60)
+bars = algovex.blackout(bars, w)             # drop bars around releases ('keep' or 'flag' also work)
+av.compare(["us-cpi-yoy", "gb-cpi-yoy", "ez-hicp-flash-yoy"])   # same release across countries, by period
+av.market_venues("us-cpi-mom")               # Kalshi vs Polymarket track record + current disagreements
+av.on_release("us-cpi-mom", lambda r: print(r["actual"], r["consensus"]))  # polls every 5 s; Ctrl-C to stop
+
+av = algovex.Client(cache=True)              # keep answers on disk (12 h; past as_of answers for good)
+```
+
 ## Errors and limits
 
 Errors raise `algovex.AuthenticationError` (401), `PermissionDenied` (403, needs a higher plan), `NotFound` (404),

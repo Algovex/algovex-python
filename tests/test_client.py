@@ -357,3 +357,76 @@ class BrowserLabTests(unittest.TestCase):
         b = client(FakeResponse(body={'date': '2026-12-20', 'releases': [], 'markdown': '# Release brief'})).brief('2026-12-20')
         self.assertEqual(len(b), 0)
         self.assertIn('consensus', b.columns)
+
+
+class DepthTests(unittest.TestCase):
+    def test_as_of_cuts_every_end_and_sets_series_as_of(self):
+        av = client(FakeResponse(body={'data': [], 'meta': {}}), FakeResponse(body={'data': [], 'meta': {}}),
+                    FakeResponse(body={'data': [], 'meta': {}}))
+        with av.as_of('2023-06-01'):
+            av.series('us-cpi-mom')
+            av.releases('us-cpi-mom', end='2024-01-01')
+        av.releases('us-cpi-mom', end='2024-01-01')
+        calls = av.session.calls
+        self.assertEqual(calls[0][2]['as_of'], '2023-06-01')
+        self.assertEqual(calls[1][2]['end'], '2023-06-01')
+        self.assertEqual(calls[2][2]['end'], '2024-01-01')  # outside the block: unchanged
+
+    def test_cache_reuses_answers_and_keeps_past_as_of(self):
+        import tempfile
+        body = {'data': [{'period': '2023-04-01', 'value': 0.4}], 'meta': {}}
+        with tempfile.TemporaryDirectory() as d:
+            av = algovex.Client(api_key='avx_test', base_url='https://x/api', cache=d, cache_ttl=0,
+                                session=FakeSession([FakeResponse(body=body), FakeResponse(body=body)]))
+            av.series('us-cpi-mom', as_of='2023-06-01')
+            again = av.series('us-cpi-mom', as_of='2023-06-01')  # past as_of: kept despite ttl 0
+            self.assertEqual(len(av.session.calls), 1)
+            self.assertEqual(again.iloc[0], 0.4)
+            av.series('us-cpi-mom')  # no as_of + ttl 0: asks again
+            self.assertEqual(len(av.session.calls), 2)
+            self.assertEqual(av.clear_cache(), 2)
+
+    def test_blackouts_and_blackout(self):
+        av = client(FakeResponse(body={'windows': [
+            {'start': '2026-06-05T12:00:00+00:00', 'end': '2026-06-05T14:00:00+00:00', 'indicators': ['us-cpi-mom']}]}))
+        w = av.blackouts(['us-cpi-mom'], start='2026-01-01')
+        self.assertEqual(av.session.calls[0][2]['indicator'], 'us-cpi-mom')
+        bars = pd.DataFrame({'close': [1, 2, 3]},
+                            index=pd.to_datetime(['2026-06-05 11:00', '2026-06-05 13:00', '2026-06-05 15:00']))
+        self.assertEqual(list(algovex.blackout(bars, w)['close']), [1, 3])
+        self.assertEqual(list(algovex.blackout(bars, w, mode='keep')['close']), [2])
+        self.assertEqual(list(algovex.blackout(bars, w, mode='flag')['blackout']), [False, True, False])
+        self.assertEqual(len(algovex.blackout(bars, w.iloc[0:0])), 3)
+
+    def test_compare_and_venues_and_next_releases(self):
+        av = client(
+            FakeResponse(body={'indicators': [{'indicator': 'a'}, {'indicator': 'b'}], 'pairs': [{'a': 'a', 'b': 'b'}],
+                               'data': [{'period': '2026-10-01', 'a': {'actual': 3.0, 'release_date': '2026-11-12'},
+                                         'b': {'actual': 2.0, 'release_date': '2026-11-19'}}], 'meta': {}}),
+            FakeResponse(body={'scorecard': {'venues': {'kalshi': {'releases': 3, 'exact_rate': 0.5}},
+                                             'head_to_head': {'both_priced': 0}, 'by_indicator': []},
+                               'mismatches': {'releases': [{'release_id': 1, 'indicator': 'x', 'name': 'X',
+                                                            'scheduled_at': '2027-01-13T13:30:00Z', 'consensus': 0.3,
+                                                            'kalshi': {'implied': 0.31}, 'polymarket': {'implied': 0.18},
+                                                            'gap': 0.13, 'gap_steps': 1.3}]}}),
+            FakeResponse(body={'asset': 'usdjpy', 'releases': [
+                {'release_id': 1, 'indicator': 'us-cpi-mom', 'scheduled_at': '2027-01-13T13:30:00Z',
+                 'typical_move_30m': {'median_abs': 0.21, 'p90_abs': 0.5, 'n': 30}}]}))
+        df = av.compare(['a', 'b'])
+        self.assertEqual(df[('b', 'actual')].iloc[0], 2.0)
+        v = av.market_venues()
+        self.assertEqual(v.loc['kalshi', 'exact_rate'], 0.5)
+        self.assertEqual(v.attrs['mismatches']['gap_steps'].iloc[0], 1.3)
+        n = av.next_releases('JPY')
+        self.assertEqual(n['move_median_30m'].iloc[0], 0.21)
+
+    def test_watch_calls_back_once_per_release(self):
+        upd = lambda rows, t: FakeResponse(body={'data': rows, 'meta': {'server_time': t}})  # noqa: E731
+        r1 = {'id': 1, 'indicator': 'us-cpi-mom', 'actual': 0.3}
+        r2 = {'id': 2, 'indicator': 'us-jobless', 'actual': 220}
+        av = client(upd([r1, r2], 't1'), upd([r1], 't2'), *[upd([], 't3')] * 5)
+        got = []
+        with mock.patch('time.sleep'), mock.patch('time.monotonic', side_effect=[0, 0, 1, 2, 9, 9]):
+            n = av.on_release('us-cpi-mom', got.append, timeout=5)
+        self.assertEqual((n, [r['id'] for r in got]), (1, [1]))
+        self.assertEqual(av.session.calls[1][2]['since'], 't1')
