@@ -8,11 +8,11 @@ it was known at the time. The same regimes as the web builder (https://algovex.a
     av = algovex.Client()
     r = (av.new_regime(start="2006-01-01")
            .threshold("Inflation", indicator("us-cpi-yoy"), cuts=[2.5], labels=["Low", "High"])
-           .direction("Labour", indicator("us-unemployment-rate"), window=3, labels=["Improving", "Worsening"]))
+           .direction("Labor", indicator("us-unemployment-rate"), window=3, labels=["Improving", "Worsening"]))
     res = r.apply(["SPY", "TLT", "GLD"])
     res.stats            # per asset x regime: annual return, vol, Sharpe, hit rate, drawdown, t-stats, forward returns
     res.timeline         # the regime on each date (and each dimension's state)
-    r.save("Inflation x labour")   # now also in the web app's list
+    r.save("Inflation x labor")   # now also in the web app's list
 
     av.regimes()                   # your saved regimes, from the web or the SDK
     av.regime(7).apply()           # re-run a saved regime on fresh data

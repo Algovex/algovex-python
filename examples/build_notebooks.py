@@ -69,7 +69,7 @@ cpi[cols].tail(8)'''),
         ('code', '''core = cpi[cpi["indicator"] == "us-core-cpi-mom"].dropna(subset=["rx_usdjpy_60m"])
 fig, ax = plt.subplots(figsize=(7, 5))
 ax.scatter(core["surprise"], core["rx_usdjpy_60m"], s=24)
-ax.axhline(0, color="grey", lw=0.8); ax.axvline(0, color="grey", lw=0.8)
+ax.axhline(0, color="gray", lw=0.8); ax.axvline(0, color="gray", lw=0.8)
 ax.set_xlabel("Core CPI surprise (pp, vs market-implied or consensus)")
 ax.set_ylabel("USD/JPY first hour (%)")
 ax.set_title("Core CPI surprise vs USD/JPY in the first hour")
@@ -131,7 +131,7 @@ print("Average probability on the outcome that printed:", round(last["p_actual"]
 cal["bin"] = pd.cut(cal["prob"], [0, 0.1, 0.2, 0.3, 0.5, 0.7, 1.0])
 table = cal.groupby("bin", observed=True).agg(priced=("prob", "mean"), happened=("hit", "mean"), n=("hit", "size"))
 ax = table.plot(x="priced", y="happened", marker="o", legend=False, figsize=(5, 5))
-ax.plot([0, 1], [0, 1], color="grey", lw=0.8, ls="--")
+ax.plot([0, 1], [0, 1], color="gray", lw=0.8, ls="--")
 ax.set_xlabel("Probability priced"); ax.set_ylabel("Share that happened")
 ax.set_title("US CPI m/m: prediction-market calibration")
 plt.tight_layout()
@@ -242,8 +242,8 @@ for name, color in (("follow", "tab:blue"), ("fade", "tab:orange")):
     trades = pd.concat([pd.DataFrame(runs[(name, p)].stats["closed_trades"]) for p in PERIODS])
     trades["exit_date"] = pd.to_datetime(trades["exit_date"])
     ax.step(trades["exit_date"], trades["pnl_pct"].cumsum(), where="post", color=color, label=name)
-ax.axhline(0, color="grey", lw=0.8)
-ax.axvline(pd.Timestamp("2023-01-01"), color="grey", ls="--", lw=0.8)
+ax.axhline(0, color="gray", lw=0.8)
+ax.axvline(pd.Timestamp("2023-01-01"), color="gray", ls="--", lw=0.8)
 ax.set_ylabel("Sum of trade returns (%)")
 ax.set_title("UK CPI on GBP/USD, 1-hour hold, 2-pip spread: follow vs fade")
 ax.legend()
@@ -282,10 +282,10 @@ alert when the regime changes. Everything uses the numbers **as they were publis
 show up in the web builder at https://algovex.ai/regimes.'''),
         ('code', SETUP + '''
 from algovex import indicator, market'''),
-        ('md', '## 1. Inflation × labour market, since 1990'),
+        ('md', '## 1. Inflation × labor market, since 1990'),
         ('code', '''r = (av.new_regime(start="1990-01-01")
        .threshold("Inflation", indicator("us-cpi-yoy"), cuts=[3], labels=["Low", "High"])
-       .direction("Labour", indicator("us-unemployment-rate"), window=3, labels=["Improving", "Worsening"]))
+       .direction("Labor", indicator("us-unemployment-rate"), window=3, labels=["Improving", "Worsening"]))
 res = r.apply(["^GSPC", "SPY", "TLT", "GLD"])
 res'''),
         ('code', '''# Next month's return in each regime: annual return, vol, Sharpe, hit rate, drawdown, t-stats
@@ -314,7 +314,7 @@ pd.DataFrame({k: alloc.allocation[k] for k in ("strategy", "benchmark", "equal_w
         ('code', '''alloc.allocation_curves.plot(logy=True, figsize=(11, 4), title="Allocation vs buy and hold (growth of 100)")
 plt.tight_layout()'''),
         ('code', '''# Saved regimes appear in the web app too; alerts=True emails you when the regime changes
-r.save("Inflation x labour (notebook)", alerts=True)
+r.save("Inflation x labor (notebook)", alerts=True)
 av.regimes()[["id", "name", "current_regime", "created_via"]]'''),
         ('code', '''# What the regime history looked like on a past date (only data published by then)
 r.series(as_of="2020-03-31").tail()'''),
