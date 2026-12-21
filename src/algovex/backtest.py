@@ -58,6 +58,12 @@ class Backtest:
             df['date'] = pd.to_datetime(df['date'])
         return df
 
+    def robustness(self):
+        """Does the result survive real life? A dict: costs (1x/2x/3x), drop_best (without the 5 best trades),
+        halves (first vs second half of the trades, with t), years, and verdict (plain-words warnings; empty when it
+        passed every check). Worked out from the run's own trades, so it is instant."""
+        return self.refresh(include='robustness').data.get('robustness') or {}
+
     def equity(self):
         """Equity curve indexed by date: value (the strategy) and benchmark (buy and hold)."""
         rows = self.refresh(include='equity').data.get('equity_curve') or []

@@ -665,6 +665,25 @@ class Client:
         df.attrs['asset'] = body['asset']
         return df
 
+    def replay(self, indicator=None, date=None, release_id=None):
+        """A release as it happened, in the order information arrived: {'release': dict, 'timeline': DataFrame
+        (at, kind, text, ...: consensus sources, market expectation before the release, our capture, moves, context,
+        corrections), 'paths': DataFrame (minute 0-60 × asset, % move; '<asset>_avg' = average past reaction),
+        'tradeable': DataFrame (the move left after the first whole minute past our capture)}."""
+        if release_id is not None:
+            body = self.get(f'/macro/v1/replay/{int(release_id)}/')
+        else:
+            body = self.get('/macro/v1/replay/', code=indicator, date=str(date)[:10] if date else None)
+        paths = {}
+        for m in body.get('moves', []):
+            paths[m['asset']] = pd.Series(m['path'], dtype='float64')
+            if m.get('average_path'):
+                paths[f"{m['asset']}_avg"] = pd.Series(m['average_path'], dtype='float64')
+        df_paths = pd.DataFrame(paths)
+        df_paths.index.name = 'minute'
+        return {'release': body['release'], 'timeline': _frame(body['timeline'], datetimes=('at',)),
+                'paths': df_paths, 'tradeable': pd.DataFrame(body.get('tradeable', []))}
+
     def blackouts(self, indicators, start=None, end=None, before=30, after=60):
         """Time windows around releases (`before`/`after` minutes of the scheduled time), merged where they
         overlap: DataFrame start, end (UTC), indicators. Pass it to algovex.blackout(df, windows)."""

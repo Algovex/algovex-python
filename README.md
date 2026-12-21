@@ -3,6 +3,7 @@
 Python client for [Algovex](https://algovex.ai/data-api): economic releases captured seconds after publication,
 consensus with sources, Kalshi/Polymarket implied values, point-in-time history (what was known on any date,
 no later revisions), and backtests. Everything comes back as pandas DataFrames.
+Full API reference (each endpoint with its SDK method), limits and changelog: https://algovex.ai/docs
 
 ```bash
 pip install algovex
@@ -56,8 +57,11 @@ bt.stats["sharpe_ratio"], bt.equity().tail(), bt.trades().head()
 | `strategies(defaults=False)` | your strategies (plus the public library with `defaults=True`) |
 | `strategy(id)` | one strategy with its graph |
 | `create_strategy(name, graph)` | save a strategy from a graph |
-| `backtest(strategy, symbol, start, end=, asset_type=, interval=, ..., wait=True)` | a `Backtest`: `.stats`, `.equity()`, `.trades()`, `.url` |
+| `backtest(strategy, symbol, start, end=, asset_type=, interval=, ..., wait=True)` | a `Backtest`: `.stats`, `.equity()`, `.trades()`, `.robustness()`, `.url` |
 | `get_backtest(id)`, `backtests()` | one run, or your recent runs |
+
+`bt.robustness()` checks the result without a rerun: 2x/3x costs, without the 5 best trades, first vs second
+half (with t), profit by year, and `verdict`, a list of plain-words warnings (empty when it passed everything).
 
 Pro: 10 API backtests a day, one at a time. Pro + Data: 100 a day, two at a time.
 
@@ -132,6 +136,15 @@ av.market_venues("us-cpi-mom")               # Kalshi vs Polymarket track record
 av.on_release("us-cpi-mom", lambda r: print(r["actual"], r["consensus"]))  # polls every 5 s; Ctrl-C to stop
 
 av = algovex.Client(cache=True)              # keep answers on disk (12 h; past as_of answers for good)
+```
+
+## Release-day replay
+
+```python
+r = av.replay("us-nonfarm-payrolls", "2026-12-04")   # or av.replay(release_id=3803)
+r["timeline"]    # consensus sources, market expectation 48h..close, our capture (latency), moves, corrections
+r["paths"]       # % move minute 0-60 per asset, and '<asset>_avg' = average past reaction in the same surprise group
+r["tradeable"]   # how much of the first hour was left after the first whole minute past our capture
 ```
 
 ## Errors and limits

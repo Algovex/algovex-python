@@ -118,6 +118,23 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(av.session.calls[-1][2], {'include': 'equity'})
         self.assertEqual(eq['value'].iloc[0], 1)
 
+    def test_backtest_robustness(self):
+        rob = {'verdict': ['The profit disappears at 2x trading costs.'], 'passed': False, 'costs': []}
+        av = client(FakeResponse(200, {'data': {'id': 'b1', 'status': 'completed', 'robustness': rob}}))
+        bt = algovex.Backtest(av, {'id': 'b1', 'status': 'completed'})
+        self.assertEqual(bt.robustness()['passed'], False)
+        self.assertEqual(av.session.calls[-1][2], {'include': 'robustness'})
+
+    def test_replay(self):
+        body = {'release': {'id': 1, 'actual': -6}, 'timeline': [{'at': '2026-12-04T13:30:00+00:00', 'kind': 'scheduled', 'text': 'x'}],
+                'moves': [{'asset': 'gold', 'path': [0, 1.4, 1.8], 'average_path': [0, 0.2, 0.3]}],
+                'tradeable': [{'asset': 'gold', 'left_pct': 0.7}]}
+        av = client(FakeResponse(200, body))
+        out = av.replay('us-nonfarm-payrolls', '2026-12-04')
+        self.assertEqual(av.session.calls[0][2], {'code': 'us-nonfarm-payrolls', 'date': '2026-12-04'})
+        self.assertEqual((out['paths'].loc[1, 'gold'], out['paths'].loc[2, 'gold_avg']), (1.4, 0.3))
+        self.assertEqual(out['tradeable']['left_pct'][0], 0.7)
+
     def test_failed_backtest_raises(self):
         av = client(FakeResponse(202, {'id': 'b1', 'status': 'running'}),
                     FakeResponse(200, {'data': {'id': 'b1', 'status': 'failed', 'error': 'No data for XYZ'}}))
