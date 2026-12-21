@@ -721,6 +721,51 @@ class Client:
         df.attrs['mismatches'] = _frame(mm, datetimes=('scheduled_at',))
         return df
 
+    def event_study(self, indicator, asset=None, windows=None, split='surprise', min_abs_z=None, since=None,
+                    until=None, regime=None, regime_states=None, wait=True, timeout=600):
+        """How `asset` moved after each release of `indicator`, split by surprise (vs markets, else consensus),
+        'direction' (vs the previous print) or 'none'. windows: 5m, 30m, 60m, close, 1d, 5d. regime: a Regime, a
+        regime spec, a saved regime id or 'quadrants' (US growth/inflation), with regime_states = the regimes to keep
+        (as known before each release). Returns a DataFrame indexed by (group, window): n, mean, median, up_rate,
+        abs_mean, t, halves_agree, thin; .attrs: releases (DataFrame), paths (mean 0-60 min path per group),
+        contrast (above minus below, Welch t), notes. Missing minute reactions are fetched server-side; with
+        wait=True this retries until they're in."""
+        body = {'indicator': indicator, 'asset': asset, 'windows': list(windows) if windows else None, 'split': split,
+                'min_abs_z': min_abs_z, 'since': _date(since), 'until': self._end(until)}
+        if regime is not None:
+            if not regime_states:
+                raise ValueError('regime_states: which regimes to keep, e.g. ["Growth rising · Inflation rising"]')
+            if regime == 'quadrants':
+                src = {'preset': 'quadrants'}
+            elif isinstance(regime, int):
+                src = {'id': regime}
+            else:
+                src = {'spec': regime.spec if hasattr(regime, 'spec') else regime}
+            body['regime'] = {**src, 'states': list(regime_states)}
+        body = {k: v for k, v in body.items() if v is not None}
+        started = time.monotonic()
+        while True:
+            out = self.request('POST', '/macro/v1/event-study/', json=body)
+            if out.get('status') != 'computing' or not wait:
+                break
+            if time.monotonic() - started > timeout:
+                raise AlgovexError(408, f'Still fetching {out.get("missing")} reactions; call again later.', out)
+            time.sleep(15)
+        if out.get('status') == 'computing':
+            return out
+        rows = []
+        for g, grp in out['groups'].items():
+            for w, st in grp['windows'].items():
+                rows.append({'group': g, 'label': grp['label'], 'window': w, **(st or {'n': 0})})
+        df = pd.DataFrame(rows).set_index(['group', 'window']) if rows else pd.DataFrame()
+        rel = pd.json_normalize(out['releases']) if out['releases'] else pd.DataFrame()
+        if not rel.empty:
+            rel['time'] = _utc(rel['time'])
+            rel.columns = [c.replace('returns.', 'ret_') for c in rel.columns]
+        df.attrs.update({'releases': rel, 'contrast': out['contrast'], 'notes': out['notes'], 'raw': out,
+                         'paths': pd.DataFrame({g: grp['path'] for g, grp in out['groups'].items() if grp.get('path')})})
+        return df
+
     # ── release callbacks (SDK-4; polls /v1/updates, no socket yet) ───────
 
     def watch(self, callback, indicators=None, interval=5, since=None, timeout=None):

@@ -430,3 +430,23 @@ class DepthTests(unittest.TestCase):
             n = av.on_release('us-cpi-mom', got.append, timeout=5)
         self.assertEqual((n, [r['id'] for r in got]), (1, [1]))
         self.assertEqual(av.session.calls[1][2]['since'], 't1')
+
+
+class EventStudyTests(unittest.TestCase):
+    def test_waits_while_computing_then_frames(self):
+        done = {'status': 'ok', 'groups': {
+            'above': {'label': 'Hotter', 'n': 2, 'windows': {'60m': {'n': 2, 'mean': 0.2, 't': 2.1}}, 'path': [0, 0.1]},
+            'all': {'label': 'All', 'n': 3, 'windows': {'60m': {'n': 3, 'mean': 0.0, 't': 0.1}}, 'path': None}},
+            'contrast': {'60m': {'diff': 0.5, 't': 3.0}}, 'notes': ['n'],
+            'releases': [{'id': 1, 'time': '2026-12-10T13:30:00Z', 'surprise': 0.1, 'returns': {'60m': 0.2}}]}
+        av = client(FakeResponse(status=202, body={'status': 'computing', 'missing': 4}), FakeResponse(body=done))
+        with mock.patch('time.sleep'):
+            df = av.event_study('us-cpi-mom', 'usdjpy', windows=['60m'], regime='quadrants',
+                                regime_states=['Growth rising · Inflation rising'])
+        self.assertEqual(df.loc[('above', '60m'), 'mean'], 0.2)
+        self.assertEqual(df.attrs['releases']['ret_60m'].iloc[0], 0.2)
+        self.assertEqual(list(df.attrs['paths'].columns), ['above'])
+        body = av.session.calls[0][3]
+        self.assertEqual(body['regime'], {'preset': 'quadrants', 'states': ['Growth rising · Inflation rising']})
+        with self.assertRaises(ValueError):
+            av.event_study('us-cpi-mom', regime='quadrants')
