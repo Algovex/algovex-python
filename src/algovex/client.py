@@ -787,6 +787,71 @@ class Client:
 
     # ── release callbacks (SDK-4; polls /v1/updates, no socket yet) ───────
 
+    # ── central banks, statements, speeches ──────────────────────────────────
+
+    def central_banks(self):
+        """Every central bank we track, at a glance: DataFrame by code with bank, country, rate, last decision,
+        next meeting, 12-month change and market odds for the next meeting (nested fields as dicts)."""
+        body = self.get('/macro/v1/central-banks/')
+        df = pd.DataFrame(body['data'])
+        if not df.empty:
+            df = df.set_index('code')
+        df.attrs['meta'] = body.get('meta', {})
+        return df
+
+    def central_bank(self, code, start=None):
+        """One bank's decisions (code = its decision indicator, e.g. 'us-fed-rate-decision'), oldest first: DataFrame
+        by date with rate, move_bp, vote, statement_url, market_p (probability markets put on the decided rate a day
+        before), market_favourite_right, has_text and tone (the statement's hawk/dove score, -2..+2, or NaN)."""
+        body = self.get(f'/macro/v1/central-banks/{code}/', start=_date(start))
+        data = body['data']
+        df = _frame(data['decisions'], dates=('date',))
+        if not df.empty:
+            df = df.set_index('date').sort_index()
+            if self._as_of:
+                df = df[df.index <= pd.Timestamp(self._as_of)]
+        df.attrs.update(bank=data['bank'], country=data['country'], code=data['code'], meta=body.get('meta', {}))
+        return df
+
+    def statement(self, code, date):
+        """A decision statement compared with the previous one, word by word: dict with blocks (same / changed /
+        added / removed), similarity, url, previous_date, previous_url, language and tone {score, label, summary,
+        reason, quotes} (None until scores are published)."""
+        return self.get(f'/macro/v1/central-banks/{code}/statements/{_date(date)}/')['data']
+
+    def tone_history(self, code='us-fed-rate-decision', start=None):
+        """Statement tone per meeting: DataFrame by date with rate, move_bp, tone and tone_change (vs the previous
+        scored statement). Tone is scored from the statement text after it is published (-2 very dovish .. +2 very
+        hawkish), so use it from the decision time on, not before."""
+        df = self.central_bank(code, start=start)
+        if df.empty or 'tone' not in df:
+            return pd.DataFrame(columns=['rate', 'move_bp', 'tone', 'tone_change'])
+        out = df[['rate', 'move_bp', 'tone']].dropna(subset=['tone']).copy()
+        out['tone_change'] = out['tone'].diff()
+        out.attrs = df.attrs
+        return out
+
+    def speeches(self, speaker=None, start=None, end=None, limit=50):
+        """Fed Board speeches and congressional testimony, newest first: DataFrame with id, kind, speaker, role,
+        title, venue, delivered_at (UTC), url, page, has_text and the tone columns tone (score), tone_label,
+        tone_summary. speaker matches part of the name ('powell'); limit 1-500."""
+        body = self.get('/macro/v1/speeches/', speaker=speaker, start=_date(start), end=self._end(end), limit=limit)
+        rows = []
+        for r in body['data']:
+            t = r.get('tone') or {}
+            rows.append({**{k: v for k, v in r.items() if k != 'tone'},
+                         'tone': t.get('score'), 'tone_label': t.get('label'), 'tone_summary': t.get('summary')})
+        df = _frame(rows, datetimes=('delivered_at',))
+        if df.empty:
+            df = pd.DataFrame(columns=['id', 'kind', 'speaker', 'role', 'title', 'venue', 'delivered_at', 'url', 'page',
+                                       'has_text', 'tone', 'tone_label', 'tone_summary'])
+        df.attrs['meta'] = body.get('meta', {})
+        return df
+
+    def speech(self, speech_id):
+        """One speech with its full text: dict with the list fields, tone (dict or None) and paragraphs."""
+        return self.get(f'/macro/v1/speeches/{speech_id}/')['data']
+
     def watch(self, callback, indicators=None, interval=5, since=None, timeout=None):
         """Call `callback(release)` (a dict, as in updates()) for each release captured from now on, optionally only
         for `indicators`. Polls every `interval` seconds (min 2; each poll is one request) until `timeout` seconds

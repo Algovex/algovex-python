@@ -147,6 +147,20 @@ r["paths"]       # % move minute 0-60 per asset, and '<asset>_avg' = average pas
 r["tradeable"]   # how much of the first hour was left after the first whole minute past our capture
 ```
 
+## Central banks, statements and speeches (0.7.0)
+
+```python
+av.central_banks()                                   # every bank: rate, last/next decision, market odds
+fed = av.central_bank("us-fed-rate-decision")        # decisions: rate, move_bp, vote, market_p, tone
+av.statement("us-fed-rate-decision", "2026-12-09")   # the statement vs the last one, word by word, with its tone
+av.tone_history()                                    # statement tone per meeting (-2 dovish .. +2 hawkish) + change
+sp = av.speeches(speaker="powell", start="2024-01-01")   # Fed Board speeches + testimony with tone
+av.speech(sp["id"].iloc[0])["paragraphs"]            # the full text
+```
+
+Tone is scored from the text after it is published, with every supporting quote checked against the text; use it
+from the statement or speech time on, not before. Method and validation: https://algovex.ai/economic-calendar/speeches/#method
+
 ## Errors and limits
 
 Errors raise `algovex.AuthenticationError` (401), `PermissionDenied` (403, needs a higher plan), `NotFound` (404),

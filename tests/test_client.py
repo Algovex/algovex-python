@@ -437,6 +437,35 @@ class DepthTests(unittest.TestCase):
         n = av.next_releases('JPY')
         self.assertEqual(n['move_median_30m'].iloc[0], 0.21)
 
+    def test_central_banks_tone_and_speeches(self):
+        decisions = {'code': 'us-fed-rate-decision', 'bank': 'Fed', 'country': 'US', 'decisions': [
+            {'date': '2026-12-09', 'rate': 4.25, 'move_bp': 0, 'tone': 1.0, 'has_text': True},
+            {'date': '2026-10-28', 'rate': 4.25, 'move_bp': -25, 'tone': 0.5, 'has_text': True},
+            {'date': '2026-09-16', 'rate': 4.5, 'move_bp': -25, 'tone': None, 'has_text': False}]}
+        tone = {'score': 1.0, 'label': 'Hawkish', 'summary': 's', 'reason': 'r', 'quotes': ['q']}
+        av = client(
+            FakeResponse(body={'data': [{'code': 'us-fed-rate-decision', 'bank': 'Fed', 'rate': 4.25}], 'meta': {}}),
+            FakeResponse(body={'data': decisions, 'meta': {'count': 3}}),
+            FakeResponse(body={'data': {'blocks': [], 'tone': tone}}),
+            FakeResponse(body={'data': [{'id': 'powell20261201a', 'speaker': 'Jerome H. Powell',
+                                         'delivered_at': '2026-12-01T17:00:00Z', 'tone': tone},
+                                        {'id': 'cook20261120a', 'speaker': 'Lisa D. Cook',
+                                         'delivered_at': '2026-11-20T15:00:00Z', 'tone': None}], 'meta': {}}),
+            FakeResponse(body={'data': {'id': 'powell20261201a', 'paragraphs': ['Thank you.']}}))
+        self.assertEqual(av.central_banks().loc['us-fed-rate-decision', 'rate'], 4.25)
+        th = av.tone_history()
+        self.assertEqual(list(th['tone']), [0.5, 1.0])  # oldest first, unscored meeting dropped
+        self.assertEqual(th['tone_change'].iloc[-1], 0.5)
+        self.assertEqual(th.attrs['bank'], 'Fed')
+        self.assertEqual(av.statement('us-fed-rate-decision', '2026-12-09')['tone']['label'], 'Hawkish')
+        self.assertIn('/central-banks/us-fed-rate-decision/statements/2026-12-09/', av.session.calls[2][1])
+        sp = av.speeches(speaker='powell')
+        self.assertEqual(sp['tone'].iloc[0], 1.0)
+        self.assertTrue(pd.isna(sp['tone'].iloc[1]))
+        self.assertEqual(str(sp['delivered_at'].dt.tz), 'UTC')
+        self.assertEqual(av.session.calls[3][2]['speaker'], 'powell')
+        self.assertEqual(av.speech('powell20261201a')['paragraphs'], ['Thank you.'])
+
     def test_watch_calls_back_once_per_release(self):
         upd = lambda rows, t: FakeResponse(body={'data': rows, 'meta': {'server_time': t}})  # noqa: E731
         r1 = {'id': 1, 'indicator': 'us-cpi-mom', 'actual': 0.3}
