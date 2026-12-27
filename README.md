@@ -168,8 +168,19 @@ Errors raise `algovex.AuthenticationError` (401), `PermissionDenied` (403, needs
 retries (up to `max_retries`); daily limits and backtest limits raise straight away. `av.rate_limit` holds the
 `X-RateLimit-*` headers of the last response.
 
-Example notebooks (point-in-time panel, CPI surprise vs USD/JPY, prediction-market odds vs outcomes, backtests by
-API): [examples/](https://github.com/algovex/algovex-python/tree/main/examples).
+## Example notebooks
+
+Run them in Colab (the first cell installs `algovex` and asks for your key) or download them from
+[examples/](https://github.com/Algovex/algovex-python/tree/main/examples). Notebooks that call `panel` need Pro + Data.
+
+| Notebook | What it shows | |
+|---|---|---|
+| [What was known on any date](examples/01_point_in_time_in_one_call.ipynb) | Payrolls as first published vs today, and a point-in-time panel in one call. | [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Algovex/algovex-python/blob/main/examples/01_point_in_time_in_one_call.ipynb) |
+| [CPI surprises and USD/JPY](examples/02_cpi_surprise_and_usdjpy.ipynb) | Every CPI surprise since 2019 against the move 5 minutes to 5 days later. | [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Algovex/algovex-python/blob/main/examples/02_cpi_surprise_and_usdjpy.ipynb) |
+| [Prediction markets vs outcomes](examples/03_prediction_market_odds_vs_outcomes.ipynb) | Kalshi/Polymarket vs the consensus: errors and calibration. | [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Algovex/algovex-python/blob/main/examples/03_prediction_market_odds_vs_outcomes.ipynb) |
+| [Backtest by API](examples/04_backtest_by_api.ipynb) | A UK CPI rule on GBP/USD, split in two periods, at 3x costs and on another market. | [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Algovex/algovex-python/blob/main/examples/04_backtest_by_api.ipynb) |
+| [Custom regimes](examples/05_custom_regimes.ipynb) | Inflation x labor regimes, the revised-data gap, an HMM and an allocation. | [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Algovex/algovex-python/blob/main/examples/05_custom_regimes.ipynb) |
+| [Do surprises move FX? (first prints vs revised)](examples/06_replicating_abdv_on_first_prints.ipynb) | Andersen, Bollerslev, Diebold & Vega (2003) rerun since 2019: CPI surprises explain 35% of the 5-minute EUR/USD move on first prints, 20% on revised data. | [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Algovex/algovex-python/blob/main/examples/06_replicating_abdv_on_first_prints.ipynb) |
 
 ## Development
 

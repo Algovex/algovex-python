@@ -8,12 +8,18 @@ from pathlib import Path
 
 HERE = Path(__file__).parent
 
-SETUP = '''# pip install algovex matplotlib
+SETUP = '''%pip install -q algovex matplotlib
+import os
+from getpass import getpass
+
 import algovex
 import matplotlib.pyplot as plt
 import pandas as pd
 
-av = algovex.Client()  # reads ALGOVEX_API_KEY (create one at https://algovex.ai/data-api)'''
+if not os.environ.get("ALGOVEX_API_KEY"):  # create one at https://algovex.ai/data-api (never save it in the notebook)
+    os.environ["ALGOVEX_API_KEY"] = getpass("Algovex API key: ")
+av = algovex.Client()'''
+OLD_SETUP_START = '# pip install algovex matplotlib'  # patch_setup() replaces this cell in executed notebooks
 
 NOTEBOOKS = {
     '01_point_in_time_in_one_call.ipynb': [
@@ -319,6 +325,94 @@ av.regimes()[["id", "name", "current_regime", "created_via"]]'''),
         ('code', '''# What the regime history looked like on a past date (only data published by then)
 r.series(as_of="2020-03-31").tail()'''),
     ],
+    '06_replicating_abdv_on_first_prints.ipynb': [
+        ('md', '''# Do surprises move FX? A classic study, on first prints vs revised data
+
+Andersen, Bollerslev, Diebold and Vega (2003, *American Economic Review*, "Micro Effects of Macro Announcements")
+showed that exchange rates jump within minutes of US releases, in proportion to the **standardized surprise**:
+(actual − survey expectation) / the standard deviation of those surprises.
+
+This notebook reruns the core test on 2019 onward for five US releases and three assets, using the 5-minute
+reaction from the minute before the print. Then it asks the question a backtest has to ask: what if you had
+used **today's revised numbers** instead of what was actually published on the day?
+
+Needs Pro + Data (`panel`). Expectations here are the economist consensus, as in the paper.'''),
+        ('code', SETUP + '''
+import numpy as np'''),
+        ('md', '## 1. Every release since 2019: first print, consensus and the market reaction'),
+        ('code', '''CODES = ["us-nonfarm-payrolls", "us-cpi-mom", "us-core-cpi-mom", "us-retail-sales-mom", "us-ppi-mom"]
+ASSETS = ["eurusd", "usdjpy", "gold"]
+
+panel = av.panel(CODES, start="2019-01-01", reactions=True)
+rel = panel.dropna(subset=["actual", "consensus", "rx_eurusd_5m"]).copy()
+rel[["date", "indicator", "release_period", "actual", "consensus", "rx_eurusd_5m", "rx_usdjpy_5m", "rx_gold_5m"]].tail()'''),
+        ('md', '''## 2. Today's revised value for the same periods
+
+`av.series(code)` returns each period as it stands today. Joined on the period each release reported, it gives the
+"revised" actual a typical backtest would use.'''),
+        ('code', '''frames = []
+for code, g in rel.groupby("indicator"):
+    today = av.series(code, start="2018-12-01")
+    frames.append(g.assign(revised=g["release_period"].map(today)))
+rel = pd.concat(frames).dropna(subset=["revised"])
+
+flips = rel.assign(flip=np.sign(rel["actual"] - rel["consensus"]) != np.sign(rel["revised"] - rel["consensus"]))
+flips.groupby("indicator")["flip"].agg(releases="size", surprise_changed_sign="sum")'''),
+        ('md', '''## 3. The test: 5-minute move on the standardized surprise
+
+For each release and asset, a regression of the 5-minute % move on the standardized surprise. The slope is the move
+per one standard deviation of surprise; R² is how much of the move the surprise explains. The scale is the same
+(first-print surprises) for both rows, so only the actual changes.'''),
+        ('code', '''def fit(x, y):
+    ok = x.notna() & y.notna()
+    slope = np.polyfit(x[ok], y[ok], 1)[0]
+    return ok.sum(), slope, np.corrcoef(x[ok], y[ok])[0, 1] ** 2
+
+rows = []
+for code, g in rel.groupby("indicator"):
+    scale = (g["actual"] - g["consensus"]).std()
+    for data, col in (("first print", "actual"), ("revised today", "revised")):
+        z = (g[col] - g["consensus"]) / scale
+        for asset in ASSETS:
+            n, slope, r2 = fit(z, g[f"rx_{asset}_5m"])
+            rows.append({"release": code, "asset": asset, "data": data, "n": n, "slope_pct_per_sd": slope, "r2": r2})
+res = pd.DataFrame(rows)
+res.pivot_table(index=["release", "asset"], columns="data", values="r2").round(2)'''),
+        ('code', '''r2 = res.pivot_table(index=["release", "asset"], columns="data", values="r2")
+ax = r2.plot.barh(figsize=(8, 6), width=0.8)
+ax.set_xlabel("R², 5-minute move on the standardized surprise")
+ax.set_title("How much of the move the surprise explains")
+plt.tight_layout()'''),
+        ('md', '''## 4. Is bad news bigger than good news?
+
+The paper found asymmetric responses: negative surprises moved the dollar more than positive ones of the same size.
+Here, the slope for surprises below and above expectations (first prints, EUR/USD).'''),
+        ('code', '''asym = []
+for code, g in rel.groupby("indicator"):
+    z = (g["actual"] - g["consensus"]) / (g["actual"] - g["consensus"]).std()
+    for side, mask in (("below expectations", z < 0), ("above expectations", z > 0)):
+        n, slope, _ = fit(z[mask], g.loc[mask, "rx_eurusd_5m"])
+        asym.append({"release": code, "side": side, "n": n, "slope_pct_per_sd": slope})
+pd.DataFrame(asym).pivot_table(index="release", columns="side", values=["slope_pct_per_sd", "n"]).round(3)'''),
+        ('md', '''## What to take from it
+
+- The surprise explains a real share of the first five minutes for CPI, core CPI and payrolls (R² about 0.25-0.35
+  on first prints). PPI and retail sales explain little on their own: they often share the minute with other
+  releases, and the market watches other parts of them.
+- On today's revised numbers CPI loses a large part of that fit (EUR/USD R² 0.35 → 0.20): seasonal-factor
+  revisions change monthly prints after the fact, and about a third of the CPI surprises since 2019 have a
+  different sign on revised data. A backtest on revised data tests a number the market never saw.
+- Payrolls change less (0.30 → 0.27): the revisions are large in jobs, but fewer of them flip the sign of the
+  surprise (11 of 56). PPI fits slightly better on revised data, but explains under a tenth of the move either way.
+- Asymmetry: for CPI, cooler-than-expected prints (bad news for the dollar) move EUR/USD 3-5 times more per
+  standard deviation than hotter ones, in line with the paper. For payrolls it's the other way round here: strong
+  reports moved it more. Small samples (16-43 per side), so treat the slopes as rough.
+
+Next: the minute-by-minute paths for each group are on https://algovex.ai/calendar/reactions, and notebook 04
+turns a rule like this into a backtest.
+
+*Minute bars from Dukascopy (bid). Past reactions don't promise future ones. Not investment advice.*'''),
+    ],
 }
 
 
@@ -339,6 +433,22 @@ def build(names=None):
                            'language_info': {'name': 'python'}}}
         (HERE / name).write_text(json.dumps(nb, indent=1) + '\n')
         print('wrote', name)
+
+
+def patch_setup(names=None):
+    """Swap the old setup cell for SETUP in executed notebooks without dropping their outputs."""
+    for name in NOTEBOOKS:
+        path = HERE / name
+        if (names and name not in names) or not path.exists():
+            continue
+        nb = json.loads(path.read_text())
+        for c in nb['cells']:
+            src = ''.join(c['source'])
+            if c['cell_type'] == 'code' and src.startswith(OLD_SETUP_START):
+                rest = src.split('av = algovex.Client()', 1)[1].split('\n', 1)
+                c['source'] = cell('code', SETUP + ('\n' + rest[1] if len(rest) > 1 else ''))['source']
+        path.write_text(json.dumps(nb, indent=1, ensure_ascii=False) + '\n')  # as nbconvert writes them
+        print('patched', name)
 
 
 if __name__ == '__main__':
