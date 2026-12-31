@@ -413,6 +413,66 @@ turns a rule like this into a backtest.
 
 *Minute bars from Dukascopy (bid). Past reactions don't promise future ones. Not investment advice.*'''),
     ],
+    '07_why_mexico_pays_more.ipynb': [
+        ('md', '''# Why does Mexico pay ~4 points more than the US to borrow for 10 years?
+
+Mexico's 10-year peso bond yields about 4 percentage points more than the US Treasury. This notebook splits that
+gap into what is **expected inflation** and what is **real return** (from Mexico's inflation-linked Udibonos), then
+asks how far the usual drivers (policy-rate and inflation gaps, peso volatility, global risk appetite, US real yields)
+explain where the spread sits today.
+
+Everything comes from `av.spread("MX")`, the same numbers as the
+[Mexico spread page](https://algovex.ai/economic-calendar/bond-spreads/mexico-us-10-year/). Needs Pro (Pro + Data
+adds every input row, to refit the model yourself). Swap `"MX"` for any country in `av.spreads()`.'''),
+        ('code', SETUP),
+        ('md', '## 1. Every spread vs the US, widest first'),
+        ('code', '''board = av.spreads()
+board[["name", "date", "spread", "fair", "verdict"]].head(12)'''),
+        ('md', '## 2. Mexico since 2001: where today sits in its own history'),
+        ('code', '''mx = av.spread("MX")
+d = mx["describe"]
+print(f"{mx['name']}: {d['spread']:.2f} pts on {d['date']} (own {d['own']:.2f}%, US {d['us']:.2f}%)")
+print(f"Range since {d['start']}: {d['min']:.2f} to {d['max']:.2f}; mean {d['mean']:.2f}; "
+      f"today is at the {d['percentile']:.0f}th percentile; 12-month change {d['change_12m']:+.2f}")
+ax = mx["history"]["spread"].plot(figsize=(10, 4), title="Mexico 10-year minus US 10-year (percentage points)")
+ax.axhline(d["mean"], ls="--", c="grey", lw=1)
+plt.show()'''),
+        ('md', '''## 3. How much of the gap is inflation?
+
+Mexico also auctions inflation-linked bonds (Udibonos). Nominal yield minus real yield is the inflation the market
+prices in (the breakeven); the US equivalent comes from TIPS. So the spread splits into a **breakeven gap** (Mexico is
+expected to inflate faster) and a **real gap** (extra real return investors demand to hold pesos).'''),
+        ('code', '''split = pd.DataFrame(mx["split"]["history"]).assign(date=lambda x: pd.to_datetime(x["date"])).set_index("date")
+split[["breakeven_gap", "real_gap"]].plot.area(figsize=(10, 4), title="Spread = breakeven gap + real gap (pts)")
+plt.show()
+latest = mx["split"]["latest"]
+print(f"Latest: {latest['spread']:.2f} = {latest['breakeven_gap']:.2f} expected-inflation gap + "
+      f"{latest['real_gap']:.2f} real gap")'''),
+        ('md', '''## 4. What the drivers say the spread "should" be
+
+A regression across every auction (peer model) maps the drivers to a fair value. `contributions` shows how each
+driver pushes today's spread above or below its long-run average; `fair` compares the model with the market. The
+`checklist` and `verdict` say how far to trust the model for this country: read them before the number.'''),
+        ('code', '''contrib = pd.DataFrame(mx["contributions"]).set_index("label")
+contrib["effect"].sort_values().plot.barh(figsize=(8, 3), title="Push vs average spread (pts)")
+plt.show()
+f = mx["fair"]
+print(f"Fair value {f['value']:.2f} vs actual {f['actual']:.2f} (gap {f['gap']:+.2f}, typical band +/-{f['band']:.2f})")
+print("Verdict:", mx["verdict"])
+pd.DataFrame(mx["checklist"])[["label", "ok", "detail"]]'''),
+        ('md', '''## 5. (Pro + Data) Refit it yourself
+
+`download` holds every input row as published on the day (and `observations_revised` on revised CPI): refit the
+model, try other drivers, or test it out of sample.'''),
+        ('code', '''if isinstance(mx.get("download"), pd.DataFrame):
+    import numpy as np
+    obs = mx["download"].dropna()
+    X = np.column_stack([np.ones(len(obs))] + [obs[k] for k in ["infl_gap", "pol_gap", "fx_vol", "vix", "us_real"]])
+    beta, *_ = np.linalg.lstsq(X, obs["spread"], rcond=None)
+    print(dict(zip(["const", "infl_gap", "pol_gap", "fx_vol", "vix", "us_real"], beta.round(3))))
+else:
+    print("Locked on this plan:", list(mx["locked"]))'''),
+    ],
 }
 
 

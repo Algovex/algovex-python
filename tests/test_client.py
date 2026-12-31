@@ -477,6 +477,34 @@ class DepthTests(unittest.TestCase):
         self.assertEqual((n, [r['id'] for r in got]), (1, [1]))
         self.assertEqual(av.session.calls[1][2]['since'], 't1')
 
+    def test_status(self):
+        entry = {'agency': 'Australian Bureau of Statistics', 'status': 'outage', 'message': 'ABS is offline.',
+                 'since': '2026-12-23T00:00:00+00:00', 'expected_back': '2027-01-03T22:00:00+00:00', 'url': None,
+                 'indicators': None, 'expected': []}
+        av = client(FakeResponse(body={'data': [entry], 'meta': {'count': 1}}), FakeResponse(body={'data': [], 'meta': {}}))
+        df = av.status()
+        self.assertEqual(df.loc['Australian Bureau of Statistics', 'status'], 'outage')
+        self.assertEqual(df.loc['Australian Bureau of Statistics', 'expected_back'], pd.Timestamp('2027-01-03 22:00', tz='UTC'))
+        self.assertEqual(av.session.calls[0][1], 'https://x/api/macro/v1/status/')
+        self.assertTrue(av.status().empty)
+
+    def test_spreads(self):
+        row = {'country': 'MX', 'name': 'Mexico', 'date': '2026-12-15', 'spread': 4.3, 'own': 9.14, 'us': 4.84,
+               'method': 'auction', 'fair': 4.43, 'band': [3.9, 5.0], 'verdict': 'unreliable', 'path': '/x/'}
+        one = {'country': 'MX', 'describe': {'spread': 4.3}, 'locked': {},
+               'history': [{'date': '2026-12-15', 'spread': 4.3, 'own': 9.14, 'us': 4.84},
+                           {'date': '2026-11-17', 'spread': 4.5, 'own': 9.3, 'us': 4.8}],
+               'download': [{'date': '2026-12-15', 'spread': 4.3, 'vix': 25.4}],
+               'fair_series': [{'date': '2026-12-15', 'fair': 4.43}]}
+        av = client(FakeResponse(body={'data': [row], 'meta': {'count': 1}}),
+                    FakeResponse(body={'data': one, 'meta': {'level': 3}}))
+        self.assertEqual(av.spreads().loc['MX', 'spread'], 4.3)
+        mx = av.spread('mx')
+        self.assertEqual(av.session.calls[1][1], 'https://x/api/macro/v1/spreads/MX/')
+        self.assertEqual(list(mx['history'].index), [pd.Timestamp('2026-11-17'), pd.Timestamp('2026-12-15')])
+        self.assertEqual((mx['download'].loc['2026-12-15', 'vix'], mx['fair_series']['fair'].iloc[0]), (25.4, 4.43))
+        self.assertEqual(mx['meta']['level'], 3)
+
 
 class EventStudyTests(unittest.TestCase):
     def test_waits_while_computing_then_frames(self):

@@ -852,6 +852,50 @@ class Client:
         """One speech with its full text: dict with the list fields, tone (dict or None) and paragraphs."""
         return self.get(f'/macro/v1/speeches/{speech_id}/')['data']
 
+    def status(self):
+        """What is wrong on the agencies' side right now, in plain words (free keys too): DataFrame by agency with
+        status ('outage' / 'degraded' / 'calendar' / 'info'), message, since, expected_back, url, indicators (codes, or
+        None for every indicator of that agency) and expected ([{indicator, name, expected_around}]: our estimates for
+        releases whose official date isn't published yet). Empty when everything is fine. Waiting rows of calendar()
+        and releases() carry the same thing as `source_status`."""
+        body = self.get('/macro/v1/status/')
+        df = _frame(body['data'], datetimes=('since', 'expected_back'))
+        if not df.empty:
+            df = df.set_index('agency')
+        df.attrs['meta'] = body.get('meta', {})
+        return df
+
+    def spreads(self):
+        """Every 10-year government bond spread vs the US: DataFrame by country (ISO code) with name, date, spread,
+        own and us yields (percent), method, the peer model's fair value and band, verdict and the page path. Widest
+        first."""
+        body = self.get('/macro/v1/spreads/')
+        df = _frame(body['data'], dates=('date',))
+        if not df.empty:
+            df = df.set_index('country')
+        df.attrs['meta'] = body.get('meta', {})
+        return df
+
+    def spread(self, country):
+        """One country's spread vs the US 10-year and its Spread Decoder (dict): describe (latest, range, percentile,
+        12-month change), fair (the peer model's fair value), drivers / drivers_now, split, checklist, verdict and
+        source; `history` as a DataFrame by date (spread, own, us). Sections beyond your plan are listed in `locked`.
+        Pro + Data adds DataFrames by date of the model's inputs as published (`download`: spread, yields, inflation
+        and policy gaps, FX volatility, VIX, US real yield) and on revised CPI (`observations_revised`), and the fitted
+        path (`fair_series`)."""
+        body = self.get(f'/macro/v1/spreads/{country.upper()}/')
+        data = dict(body['data'])
+        for key in ('history', 'download', 'observations_revised', 'fair_series'):
+            if key == 'history' or isinstance(data.get(key), list):
+                df = _frame(data.get(key) or [], dates=('date',))
+                if not df.empty:
+                    df = df.set_index('date').sort_index()
+                    if self._as_of:
+                        df = df[df.index <= pd.Timestamp(self._as_of)]
+                data[key] = df
+        data['meta'] = body.get('meta', {})
+        return data
+
     def watch(self, callback, indicators=None, interval=5, since=None, timeout=None):
         """Call `callback(release)` (a dict, as in updates()) for each release captured from now on, optionally only
         for `indicators`. Polls every `interval` seconds (min 2; each poll is one request) until `timeout` seconds

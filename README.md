@@ -161,6 +161,22 @@ av.speech(sp["id"].iloc[0])["paragraphs"]            # the full text
 Tone is scored from the text after it is published, with every supporting quote checked against the text; use it
 from the statement or speech time on, not before. Method and validation: https://algovex.ai/economic-calendar/speeches/#method
 
+## Bond spreads and source status (0.8.0)
+
+```python
+av.spreads()                           # every 10-year spread vs the US: spread, fair value, verdict (widest first)
+mx = av.spread("MX")                   # one country's Spread Decoder (dict)
+mx["history"]                          # DataFrame by date: spread, own and US yields
+mx["split"]["latest"]                  # spread = expected-inflation (breakeven) gap + real gap
+mx["fair"], mx["contributions"]        # the peer model's fair value and what pushes it
+mx["download"]                         # Pro + Data: every input row as published, to refit the model
+
+av.status()                            # agencies with an outage, a failing feed or a missing calendar, in plain words
+av.calendar(start="2027-01-04")["source_status"]   # the same, on each release still waiting
+```
+
+`status()` works on free keys. An empty frame means every source is answering.
+
 ## Errors and limits
 
 Errors raise `algovex.AuthenticationError` (401), `PermissionDenied` (403, needs a higher plan), `NotFound` (404),
@@ -181,6 +197,7 @@ Run them in Colab (the first cell installs `algovex` and asks for your key) or d
 | [Backtest by API](examples/04_backtest_by_api.ipynb) | A UK CPI rule on GBP/USD, split in two periods, at 3x costs and on another market. | [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Algovex/algovex-python/blob/main/examples/04_backtest_by_api.ipynb) |
 | [Custom regimes](examples/05_custom_regimes.ipynb) | Inflation x labor regimes, the revised-data gap, an HMM and an allocation. | [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Algovex/algovex-python/blob/main/examples/05_custom_regimes.ipynb) |
 | [Do surprises move FX? (first prints vs revised)](examples/06_replicating_abdv_on_first_prints.ipynb) | Andersen, Bollerslev, Diebold & Vega (2003) rerun since 2019: CPI surprises explain 35% of the 5-minute EUR/USD move on first prints, 20% on revised data. | [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Algovex/algovex-python/blob/main/examples/06_replicating_abdv_on_first_prints.ipynb) |
+| [Why does Mexico pay ~4 points more than the US?](examples/07_why_mexico_pays_more.ipynb) | The 10-year spread split into expected inflation and real return, and what the drivers say it should be. | [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Algovex/algovex-python/blob/main/examples/07_why_mexico_pays_more.ipynb) |
 
 ## Development
 
