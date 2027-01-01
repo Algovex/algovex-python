@@ -508,6 +508,22 @@ class DepthTests(unittest.TestCase):
         self.assertEqual((method, url, body), ('POST', 'https://x/api/macro/v1/feedback/',
                                                {'message': 'Please add Brazil', 'kind': 'missing_data'}))
 
+    def test_fomc_minutes(self):
+        row = {'date': '2026-12-30', 'meeting_date': '2026-12-09', 'published_at': '2026-12-30T19:00:00Z',
+               'url': 'https://fed/x', 'page': 'https://algovex.ai/economic-calendar/fomc-minutes/2026-12-30/',
+               'words': 4178, 'tone': {'score': 2.0, 'label': 'very hawkish', 'summary': 's', 'reason': 'r',
+                                       'quotes': []}}
+        one = {**row, 'sections': [{'heading': "Policymakers' Discussion", 'paragraphs': ['p']}]}
+        av = client(FakeResponse(body={'data': [row], 'meta': {'count': 1}}), FakeResponse(body={'data': one}))
+        df = av.fomc_minutes(start='2026-01-01')
+        self.assertEqual(df.index[0], pd.Timestamp('2026-12-30'))
+        self.assertEqual(df.loc['2026-12-30', 'meeting_date'], pd.Timestamp('2026-12-09'))
+        self.assertEqual((df.iloc[0]['tone'], df.iloc[0]['tone_label']), (2.0, 'very hawkish'))
+        self.assertEqual(df.iloc[0]['published_at'], pd.Timestamp('2026-12-30 19:00', tz='UTC'))
+        self.assertEqual(av.session.calls[0][2]['start'], '2026-01-01')
+        self.assertEqual(av.fomc_minutes_text('2026-12-30')['sections'][0]['heading'], "Policymakers' Discussion")
+        self.assertTrue(av.session.calls[1][1].endswith('/macro/v1/fomc-minutes/2026-12-30/'))
+
     def test_spreads(self):
         row = {'country': 'MX', 'name': 'Mexico', 'date': '2026-12-15', 'spread': 4.3, 'own': 9.14, 'us': 4.84,
                'method': 'auction', 'fair': 4.43, 'band': [3.9, 5.0], 'verdict': 'unreliable', 'path': '/x/'}

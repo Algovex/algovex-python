@@ -859,6 +859,30 @@ class Client:
         """One speech with its full text: dict with the list fields, tone (dict or None) and paragraphs."""
         return self.get(f'/macro/v1/speeches/{speech_id}/')['data']
 
+    def fomc_minutes(self, start=None, end=None):
+        """FOMC minutes we hold, newest first: DataFrame indexed by date (publication day, three weeks after the
+        meeting) with meeting_date, published_at (UTC), url, page, words and tone, tone_label, tone_summary (the
+        policymakers' discussion scored -2 very dovish .. +2 very hawkish; None until published). Text:
+        fomc_minutes_text(date)."""
+        body = self.get('/macro/v1/fomc-minutes/', start=_date(start), end=self._end(end))
+        rows = []
+        for r in body['data']:
+            t = r.get('tone') or {}
+            rows.append({**{k: v for k, v in r.items() if k != 'tone'},
+                         'tone': t.get('score'), 'tone_label': t.get('label'), 'tone_summary': t.get('summary')})
+        df = _frame(rows, dates=('date', 'meeting_date'), datetimes=('published_at',))
+        if df.empty:
+            df = pd.DataFrame(columns=['date', 'meeting_date', 'published_at', 'url', 'page', 'words', 'tone',
+                                       'tone_label', 'tone_summary'])
+        df = df.set_index('date')
+        df.attrs['meta'] = body.get('meta', {})
+        return df
+
+    def fomc_minutes_text(self, date):
+        """One FOMC minutes (by publication date) with its text: dict with the list fields, tone (dict or None) and
+        sections [{heading, paragraphs}], the policymakers' discussion and the policy actions first."""
+        return self.get(f'/macro/v1/fomc-minutes/{_date(date)}/')['data']
+
     def status(self):
         """What is wrong on the agencies' side right now, in plain words (free keys too): DataFrame by agency with
         status ('outage' / 'degraded' / 'calendar' / 'info'), message, since, expected_back, url, indicators (codes, or

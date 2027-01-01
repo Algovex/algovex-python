@@ -187,6 +187,17 @@ av.feedback("Please add Brazil's unemployment rate", kind="missing_data", about=
 
 `feedback()` is free on every plan (10 messages a day). It is the same inbox as the feedback button on the site.
 
+## FOMC minutes (0.9.0)
+
+```python
+m = av.fomc_minutes(start="2026-01-01")   # by publication date: meeting_date, words, tone (-2 dovish .. +2 hawkish)
+m[["meeting_date", "tone", "tone_label"]]
+doc = av.fomc_minutes_text("2026-12-30")  # sections, policymakers' discussion and policy actions first
+```
+
+Minutes come out three weeks after each meeting at 14:00 ET; tone is scored from the policymakers' discussion once
+they are published. Free keys too (within the plan's history).
+
 ## Errors and limits
 
 Errors raise `algovex.AuthenticationError` (401), `PermissionDenied` (403, needs a higher plan), `NotFound` (404),

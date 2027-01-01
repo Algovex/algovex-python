@@ -1,5 +1,5 @@
 """Algovex: economic releases, consensus, prediction-market odds, point-in-time history and backtests."""
-__version__ = '0.8.1'
+__version__ = '0.9.0'
 
 from .backtest import Backtest  # noqa: E402
 from .client import Client, blackout  # noqa: E402
