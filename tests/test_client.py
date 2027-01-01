@@ -488,6 +488,26 @@ class DepthTests(unittest.TestCase):
         self.assertEqual(av.session.calls[0][1], 'https://x/api/macro/v1/status/')
         self.assertTrue(av.status().empty)
 
+    def test_corrections_schedule_changes_and_feedback(self):
+        from datetime import date, datetime
+        fix = {'release_id': 5, 'indicator': 'cn-cpi-yoy', 'field': 'actual', 'old_value': 0.2, 'new_value': 0.6,
+               'reason': 'October republished as November', 'corrected_at': '2026-12-31T05:00:00+00:00'}
+        moved = {'indicator': 'us-cpi-yoy', 'kind': 'moved', 'old_scheduled_at': '2027-01-13T13:30:00+00:00',
+                 'new_scheduled_at': '2027-01-14T13:30:00+00:00'}
+        av = client(FakeResponse(body={'data': [fix], 'meta': {'count': 1}}),
+                    FakeResponse(body={'data': [moved], 'meta': {'count': 1}}),
+                    FakeResponse(status=201, body={'data': {'id': 7, 'received': True}}))
+        df = av.corrections(since=date(2026, 12, 1), indicator=['cn-cpi-yoy', 'cn-ppi-yoy'])
+        self.assertEqual(df.loc[0, 'corrected_at'], pd.Timestamp('2026-12-31 05:00', tz='UTC'))
+        self.assertEqual(av.session.calls[0][2], {'since': '2026-12-01', 'indicator': 'cn-cpi-yoy,cn-ppi-yoy'})
+        df = av.schedule_changes(since=datetime(2026, 12, 1, 12, 0))
+        self.assertEqual(df.loc[0, 'new_scheduled_at'], pd.Timestamp('2027-01-14 13:30', tz='UTC'))
+        self.assertEqual(av.session.calls[1][2]['since'], '2026-12-01T12:00:00')
+        self.assertEqual(av.feedback('Please add Brazil', kind='missing_data'), {'id': 7, 'received': True})
+        method, url, _, body = av.session.calls[2][:4]
+        self.assertEqual((method, url, body), ('POST', 'https://x/api/macro/v1/feedback/',
+                                               {'message': 'Please add Brazil', 'kind': 'missing_data'}))
+
     def test_spreads(self):
         row = {'country': 'MX', 'name': 'Mexico', 'date': '2026-12-15', 'spread': 4.3, 'own': 9.14, 'us': 4.84,
                'method': 'auction', 'fair': 4.43, 'band': [3.9, 5.0], 'verdict': 'unreliable', 'path': '/x/'}

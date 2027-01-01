@@ -61,6 +61,13 @@ def _date(value):
     raise TypeError(f'Expected a date or YYYY-MM-DD string, got {value!r}')
 
 
+def _since(value):
+    """A datetime keeps its time (ISO); a date or string passes as _date() does."""
+    if isinstance(value, (datetime, pd.Timestamp)):
+        return value.isoformat()
+    return _date(value)
+
+
 def _csv(value):
     """'a,b' / ['a', 'b'] -> 'a,b'; None stays None."""
     if value is None or isinstance(value, str):
@@ -864,6 +871,30 @@ class Client:
             df = df.set_index('agency')
         df.attrs['meta'] = body.get('meta', {})
         return df
+
+    def corrections(self, since=None, indicator=None):
+        """Changes to values after Algovex published them (values are never edited silently): DataFrame with
+        release_id, indicator, field (actual, previous_revised, reference_period), old_value, new_value, reason and
+        corrected_at (UTC). since: date or datetime (default 30 days ago); indicator: a code or a list."""
+        body = self.get('/macro/v1/corrections/', since=_since(since), indicator=_csv(indicator))
+        df = _frame(body['data'], datetimes=('corrected_at',))
+        df.attrs['meta'] = body.get('meta', {})
+        return df
+
+    def schedule_changes(self, since=None, indicator=None):
+        """Releases that moved, changed time or left the agency's calendar: DataFrame with kind ('moved', 'time',
+        'cancelled'), old_scheduled_at and new_scheduled_at (UTC). since: date or datetime (default 30 days ago)."""
+        body = self.get('/macro/v1/schedule-changes/', since=_since(since), indicator=_csv(indicator))
+        df = _frame(body['data'], datetimes=('old_scheduled_at', 'new_scheduled_at'))
+        df.attrs['meta'] = body.get('meta', {})
+        return df
+
+    def feedback(self, message, kind='other', about=None):
+        """Send feedback or a data request to the Algovex team (free on every plan, 10 a day). kind: 'missing_data',
+        'bug', 'suggestion' or 'other'; about: the indicator, country or page it concerns. Returns {id, received}."""
+        payload = {'message': message, 'kind': kind, 'about': about}
+        return self.request('POST', '/macro/v1/feedback/',
+                            json={k: v for k, v in payload.items() if v is not None})['data']
 
     def spreads(self):
         """Every 10-year government bond spread vs the US: DataFrame by country (ISO code) with name, date, spread,

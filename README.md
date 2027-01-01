@@ -177,6 +177,16 @@ av.calendar(start="2027-01-04")["source_status"]   # the same, on each release s
 
 `status()` works on free keys. An empty frame means every source is answering.
 
+## Corrections, schedule changes and feedback (0.8.1)
+
+```python
+av.corrections(since="2026-12-01")     # values changed after we published them: old, new, reason, when
+av.schedule_changes()                  # releases that moved, changed time or left the agency calendar (last 30 days)
+av.feedback("Please add Brazil's unemployment rate", kind="missing_data", about="BR")   # straight to the team
+```
+
+`feedback()` is free on every plan (10 messages a day). It is the same inbox as the feedback button on the site.
+
 ## Errors and limits
 
 Errors raise `algovex.AuthenticationError` (401), `PermissionDenied` (403, needs a higher plan), `NotFound` (404),
